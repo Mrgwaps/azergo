@@ -131,6 +131,10 @@ set_section() {
 # Profile that LiteLLM (boto3) signs with. aws login credentials are passed through a helper
 # profile whose credential_process asks the AWS CLI for them, so boto3 refreshes them whatever
 # its version and the CLI keeps renewing them from its refresh token.
+# Quote a credential_process argument only when it has whitespace: boto3 strips quotes, but the
+# AWS credential loader LiteLLM uses for Claude models keeps them.
+cred_arg() { if [[ "$1" =~ [[:space:]] ]]; then printf '"%s"' "$1"; else printf '%s' "$1"; fi; }
+
 sdk_profile() {
   if [[ "$AUTH" == apikey ]]; then echo ""; return; fi
   local name cp
@@ -139,11 +143,11 @@ sdk_profile() {
     [[ -n "$ACCESS_KEY_FILE" ]] || die "--auth keyfile needs accessKeyFile in $CONFIG (or --access-key-file PATH)."
     [[ -x "$SELF_DIR/aws-keyfile-creds" ]] || die "Missing helper $SELF_DIR/aws-keyfile-creds. Re-run azergo-setup."
     name="${PROFILE}-azergo-keyfile"
-    cp="\"$SELF_DIR/aws-keyfile-creds\" \"$ACCESS_KEY_FILE\""
+    cp="$(cred_arg "$SELF_DIR/aws-keyfile-creds") $(cred_arg "$ACCESS_KEY_FILE")"
   elif [[ "$AUTH" != login ]]; then echo "$PROFILE"; return
   else
     name="${PROFILE}-azergo-creds"
-    cp="\"$(command -v aws)\" configure export-credentials --profile ${PROFILE} --format process"
+    cp="$(cred_arg "$(command -v aws)") configure export-credentials --profile ${PROFILE} --format process"
   fi
   local have; have="$(profile_keys "$name")"
   if ! grep -qxF "credential_process=$cp" <<<"$have" || ! grep -qxF "region=$REGION" <<<"$have"; then

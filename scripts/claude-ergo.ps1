@@ -210,6 +210,19 @@ function Set-IniSection([string]$path, [string]$header, [string[]]$lines) {
     Set-Content -Path $path -Value $out -Encoding ascii
 }
 
+function Format-CredArg([string]$path) {
+    # credential_process lines are parsed differently by boto3 (strips quotes) and by the AWS
+    # credential loader LiteLLM uses for Claude models (keeps them). Leave a path unquoted when it
+    # has no spaces, else try its 8.3 short form, and only quote as a last resort.
+    if ($path -notmatch '\s') { return $path }
+    try {
+        $fso = New-Object -ComObject Scripting.FileSystemObject
+        $short = if (Test-Path -LiteralPath $path -PathType Container) { $fso.GetFolder($path).ShortPath } else { $fso.GetFile($path).ShortPath }
+        if ($short -and $short -notmatch '\s') { return $short }
+    } catch { }
+    return "`"$path`""
+}
+
 function Get-SdkProfile($cfg) {
     # The profile LiteLLM (boto3) signs Bedrock calls with. SSO and plain profiles are used
     # as they are. Console sign-in (aws login) credentials are handed over through a helper
@@ -225,14 +238,14 @@ function Get-SdkProfile($cfg) {
         if (-not (Test-Path -LiteralPath $helper)) { Fail "Missing helper $helper. Re-run azergo-setup to reinstall the launcher." }
         $name = "$($cfg.profile)-azergo-keyfile"
         $want = @(
-            "credential_process = powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$helper`" `"$file`"",
+            "credential_process = powershell.exe -NoProfile -ExecutionPolicy Bypass -File $(Format-CredArg $helper) $(Format-CredArg $file)",
             "region = $($cfg.region)")
     } elseif ($cfg.authMethod -ne 'login') {
         return $cfg.profile
     } else {
         $name = "$($cfg.profile)-azergo-creds"
         $want = @(
-            "credential_process = `"$(Get-AwsExe)`" configure export-credentials --profile $($cfg.profile) --format process",
+            "credential_process = $(Format-CredArg (Get-AwsExe)) configure export-credentials --profile $($cfg.profile) --format process",
             "region = $($cfg.region)")
     }
     $have = Get-ProfileSettings $name
