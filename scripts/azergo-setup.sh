@@ -2,13 +2,13 @@
 # azergo-setup.sh - one-time setup on macOS/Linux: AWS CLI profile (aws login by default, or IAM Identity Center), Bedrock checks,
 # hybrid model discovery, and installing `claude-ergo` into ~/.local/bin.
 #
-#   ./azergo-setup.sh [--auth login|sso|profile|apikey] [--api-key-file PATH] [--profile azergo] [--sso-start-url URL] [--sso-region us-east-1]
+#   ./azergo-setup.sh [--auth login|sso|profile|keyfile|apikey] [--access-key-file PATH] [--api-key-file PATH] [--profile azergo] [--sso-start-url URL] [--sso-region us-east-1]
 #                     [--account-id 123456789012] [--role-name BedrockErgoUser] [--region us-west-2]
 #                     [--mode hybrid|ergo] [--backend converse|openai] [--planner bedrock|anthropic]
 #                     [--main-model opusplan|opus|sonnet] [--use-existing-profile]
 set -euo pipefail
 AUTH=login PROFILE=azergo REGION=us-west-2 MODE=hybrid BACKEND=converse PLANNER=bedrock MAIN=opusplan
-START_URL="" SSO_REGION="" ACCOUNT="" ROLE="" EXISTING=false OPUS="" SONNET="" API_KEY_FILE=""
+START_URL="" SSO_REGION="" ACCOUNT="" ROLE="" EXISTING=false OPUS="" SONNET="" API_KEY_FILE="" ACCESS_KEY_FILE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile) PROFILE="$2"; shift 2;;         --sso-start-url) START_URL="$2"; shift 2;;
@@ -19,6 +19,7 @@ while [[ $# -gt 0 ]]; do
     --opus-model) OPUS="$2"; shift 2;;         --sonnet-model) SONNET="$2"; shift 2;;
     --auth) AUTH="$2"; AUTH_SET=1; shift 2;;
     --api-key-file) API_KEY_FILE="$2"; [[ -n "${AUTH_SET:-}" ]] || AUTH=apikey; shift 2;;
+    --access-key-file) ACCESS_KEY_FILE="$2"; [[ -n "${AUTH_SET:-}" ]] || AUTH=keyfile; shift 2;;
     --use-existing-profile) EXISTING=true; shift;;
     *) echo "unknown option $1" >&2; exit 2;;
   esac
@@ -83,7 +84,23 @@ PY
   say "Wrote [profile $PROFILE] to ~/.aws/config"
 fi
 
-if [[ "$AUTH" == apikey ]]; then
+if [[ "$AUTH" == keyfile ]]; then
+  ACCESS_KEY_FILE="$(ask 'Path to the text file holding the IAM access key and secret' "$ACCESS_KEY_FILE")"
+  CREDS="$(bash "$DIR/aws-keyfile-creds" "$ACCESS_KEY_FILE")" || { echo "Could not read an access key from $ACCESS_KEY_FILE"; exit 1; }
+  say "Found an IAM access key in the file (it stays there; azergo reads it on every use)."
+  # Check the key in a subshell only; the credentials never leave it.
+  (
+    eval "$(python3 -c 'import json,sys,shlex; c=json.loads(sys.argv[1]); print("export AWS_ACCESS_KEY_ID=%s AWS_SECRET_ACCESS_KEY=%s" % (shlex.quote(c["AccessKeyId"]), shlex.quote(c["SecretAccessKey"]))); print("export AWS_SESSION_TOKEN=%s" % shlex.quote(c["SessionToken"]) if "SessionToken" in c else "")' "$CREDS")"
+    unset AWS_PROFILE
+    arn="$(aws sts get-caller-identity --query Arn --output text 2>/dev/null)" || { echo "AWS rejected the access key in $ACCESS_KEY_FILE"; exit 1; }
+    say "Key belongs to $arn"
+    if out="$(aws bedrock-runtime converse --model-id global.amazon.ergo-1.0 --region "$REGION" \
+          --messages '[{"role":"user","content":[{"text":"Reply with exactly: OK"}]}]' --inference-config maxTokens=8192 \
+          --query 'output.message.content[?text].text | [0]' --output text 2>&1)"; then say "Amazon Ergo-1.0 answered: $out"
+    else say "Test call to Ergo failed: $(cut -c1-300 <<<"$out")"; fi
+  )
+  unset CREDS
+elif [[ "$AUTH" == apikey ]]; then
   API_KEY_FILE="$(ask 'Path to the text file holding your Bedrock API key' "$API_KEY_FILE")"
   [[ -f "$API_KEY_FILE" ]] || { echo "API key file not found: $API_KEY_FILE"; exit 1; }
   KEY="$(grep -oE 'ABSK[A-Za-z0-9+/=]{20,}|bedrock-api-key-[A-Za-z0-9+/=%._-]{20,}' "$API_KEY_FILE" | head -n1 || true)"
@@ -108,7 +125,7 @@ elif ! aws sts get-caller-identity --profile "$PROFILE" >/dev/null 2>&1; then
     *)     echo "Profile '$PROFILE' has no valid credentials; refresh them or use --auth login"; exit 1;;
   esac
 fi
-if [[ "$AUTH" != apikey ]]; then
+if [[ "$AUTH" != apikey && "$AUTH" != keyfile ]]; then
 say "Signed in as $(aws sts get-caller-identity --profile "$PROFILE" --query Arn --output text)"
 aws bedrock get-inference-profile --inference-profile-identifier global.amazon.ergo-1.0 --profile "$PROFILE" --region "$REGION" >/dev/null 2>&1 \
   && say "Amazon Ergo-1.0 is visible in this account." || say "Could not read global.amazon.ergo-1.0 in $REGION (check model access / IAM policy)."
@@ -123,17 +140,20 @@ fi
 fi
 
 mkdir -p ~/.azergo && chmod 700 ~/.azergo
-python3 - ~/.azergo/config.json "$API_KEY_FILE" <<PY
+python3 - ~/.azergo/config.json "$API_KEY_FILE" "$ACCESS_KEY_FILE" <<PY
 import json, os, sys
-p, keyfile = sys.argv[1], sys.argv[2]
+p, keyfile, accessfile = sys.argv[1], sys.argv[2], sys.argv[3]
 c = json.load(open(p)) if os.path.exists(p) else {}
 c.update(profile="$PROFILE", authMethod="$AUTH", region="$REGION", mode="$MODE", backend="$BACKEND", plannerProvider="$PLANNER", mainModel="$MAIN")
 if "$OPUS": c["opusModel"] = "$OPUS"
 if "$SONNET": c["sonnetModel"] = "$SONNET"
 if "$AUTH" == "apikey": c["apiKeyFile"] = keyfile
 else: c.pop("apiKeyFile", None)
+if "$AUTH" == "keyfile": c["accessKeyFile"] = accessfile
+else: c.pop("accessKeyFile", None)
 json.dump(c, open(p, "w"), indent=2)
 PY
 mkdir -p ~/.local/bin
 install -m 755 "$DIR/claude-ergo" ~/.local/bin/claude-ergo
+install -m 755 "$DIR/aws-keyfile-creds" ~/.local/bin/aws-keyfile-creds
 say "Installed ~/.local/bin/claude-ergo. Run: claude-ergo   (or: claude-ergo doctor)"

@@ -12,6 +12,10 @@ Help the user set up azergo. Use the `amazon-ergo` skill for background.
    - **sso**: IAM Identity Center. Only if they already have it. Ask for the start URL, the
      Identity Center region, the AWS account ID and the permission set name. See
      `${CLAUDE_PLUGIN_ROOT}/docs/iam-identity-center.md`.
+   - **keyfile**: an IAM access key and secret kept in a text file (for example on a NAS). Ask
+     for the file path, never for the key itself. Add `-AuthMethod keyfile -AccessKeyFile <path>`
+     (Windows) or `--auth keyfile --access-key-file <path>` (macOS/Linux). Use this when API keys
+     fail with an SCP explicit deny on `bedrock:CallWithBearerToken`.
    - **apikey**: an Amazon Bedrock API key kept in a text file. Ask for the file path, never
      for the key itself. Add `-AuthMethod apikey -ApiKeyFile <path>` (Windows) or
      `--auth apikey --api-key-file <path>` (macOS/Linux). Hybrid mode then needs explicit

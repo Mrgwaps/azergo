@@ -8,6 +8,10 @@
   .\azergo-setup.ps1
 
 .EXAMPLE
+  # IAM access key + secret kept in a file (read on every use, never copied). Works where an SCP blocks API keys.
+  .\azergo-setup.ps1 -AuthMethod keyfile -AccessKeyFile \\server\share\aws_keys.txt -Mode ergo
+
+.EXAMPLE
   # Amazon Bedrock API key kept in a file (read each time the proxy starts, never copied)
   .\azergo-setup.ps1 -AuthMethod apikey -ApiKeyFile \\server\share\bedrock_key.txt -Mode ergo
 
@@ -27,8 +31,9 @@
 [CmdletBinding()]
 param(
     [Alias('Profile')][string]$AwsProfile = 'azergo',
-    [ValidateSet('login', 'sso', 'profile', 'apikey')][string]$AuthMethod = 'login',
+    [ValidateSet('login', 'sso', 'profile', 'keyfile', 'apikey')][string]$AuthMethod = 'login',
     [string]$ApiKeyFile,
+    [string]$AccessKeyFile,
     [string]$SsoStartUrl,
     [string]$SsoRegion,
     [string]$AccountId,
@@ -113,6 +118,7 @@ function Get-ProfileSettings([string]$name) {
 }
 
 if ($ApiKeyFile -and -not $PSBoundParameters.ContainsKey('AuthMethod')) { $AuthMethod = 'apikey' }
+if ($AccessKeyFile -and -not $PSBoundParameters.ContainsKey('AuthMethod')) { $AuthMethod = 'keyfile' }
 if ($UseExistingProfile -and -not $PSBoundParameters.ContainsKey('AuthMethod') -and $AuthMethod -ne 'apikey') {
     # Detect how the existing profile signs in.
     $s = Get-ProfileSettings $AwsProfile
@@ -174,7 +180,39 @@ if ($AuthMethod -eq 'apikey') {
         Say 'Hybrid mode with an API key cannot list models; pass -OpusModel and -SonnetModel (Bedrock inference profile IDs), or use -Mode ergo.' 'Yellow'
     }
 }
-if (-not $SkipLogin -and $AuthMethod -ne 'apikey') {
+if ($AuthMethod -eq 'keyfile') {
+    if (-not $AccessKeyFile) { $AccessKeyFile = Ask 'Path to the text file holding the IAM access key and secret' $AccessKeyFile }
+    $helper = Join-Path $ScriptDir 'aws-keyfile-creds.ps1'
+    $json = powershell.exe -NoProfile -ExecutionPolicy Bypass -File $helper $AccessKeyFile
+    if ($LASTEXITCODE -ne 0) { throw "Could not read an access key from $AccessKeyFile." }
+    Say 'Found an IAM access key in the file (it stays there; azergo reads it on every use).' 'Green'
+    if (-not $SkipLogin) {
+        # Check the key in this process only; the environment variables are removed again below.
+        $c = $json | ConvertFrom-Json
+        $env:AWS_ACCESS_KEY_ID = $c.AccessKeyId; $env:AWS_SECRET_ACCESS_KEY = $c.SecretAccessKey
+        if ($c.PSObject.Properties['SessionToken']) { $env:AWS_SESSION_TOKEN = $c.SessionToken }
+        $json = $null; $c = $null
+        $savedProfile = $env:AWS_PROFILE; Remove-Item Env:AWS_PROFILE -ErrorAction SilentlyContinue
+        try {
+            $arn = & $aws sts get-caller-identity --query Arn --output text 2>$null
+            if ($LASTEXITCODE -ne 0) { throw "AWS rejected the access key in $AccessKeyFile." }
+            Say "Key belongs to $arn" 'Green'
+            $msgFile = [IO.Path]::GetTempFileName()
+            Set-Content $msgFile '[{"role":"user","content":[{"text":"Reply with exactly: OK"}]}]' -Encoding ascii
+            $r = & $aws bedrock-runtime converse --model-id global.amazon.ergo-1.0 --region $Region --messages "file://$msgFile" --inference-config maxTokens=8192 --query 'output.message.content[?text].text | [0]' --output text 2>&1
+            $ok = ($LASTEXITCODE -eq 0); Remove-Item $msgFile -ErrorAction SilentlyContinue
+            if ($ok) { Say "Amazon Ergo-1.0 answered: $r" 'Green' }
+            else { Say "Test call to Ergo failed: $(($r | Out-String).Trim())" 'Yellow'; Say 'Attach iam/ergo-permission-set-policy.json (or AmazonBedrockLimitedAccess) to the IAM user behind this key.' 'Yellow' }
+        } finally {
+            Remove-Item Env:AWS_ACCESS_KEY_ID, Env:AWS_SECRET_ACCESS_KEY, Env:AWS_SESSION_TOKEN -ErrorAction SilentlyContinue
+            if ($savedProfile) { $env:AWS_PROFILE = $savedProfile }
+        }
+    }
+    if ($Mode -eq 'hybrid' -and $PlannerProvider -eq 'bedrock' -and (-not $OpusModel -or -not $SonnetModel)) {
+        Say 'Hybrid mode: pass -OpusModel and -SonnetModel (Bedrock inference profile IDs), or use -Mode ergo.' 'Yellow'
+    }
+}
+if (-not $SkipLogin -and $AuthMethod -notin @('apikey', 'keyfile')) {
     & $aws sts get-caller-identity --profile $AwsProfile 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) {
         switch ($AuthMethod) {
@@ -217,6 +255,7 @@ if (Test-Path $ConfigPath) { (Get-Content $ConfigPath -Raw | ConvertFrom-Json).P
 $cfg.profile = $AwsProfile
 $cfg.authMethod = $AuthMethod
 if ($AuthMethod -eq 'apikey') { $cfg.apiKeyFile = $ApiKeyFile } elseif ($cfg.Contains('apiKeyFile')) { $cfg.Remove('apiKeyFile') }
+if ($AuthMethod -eq 'keyfile') { $cfg.accessKeyFile = $AccessKeyFile } elseif ($cfg.Contains('accessKeyFile')) { $cfg.Remove('accessKeyFile') }
 # Explicit flags win; otherwise keep what an earlier setup saved, else use the default.
 $opts = [ordered]@{ region = 'Region'; mode = 'Mode'; backend = 'Backend'; plannerProvider = 'PlannerProvider'; mainModel = 'MainModel'; port = 'Port' }
 foreach ($k in $opts.Keys) {
@@ -234,6 +273,7 @@ if ($PlannerProvider -eq 'anthropic' -and -not $env:ANTHROPIC_API_KEY) {
 if (-not (Test-Path $BinDir)) { New-Item -ItemType Directory -Path $BinDir | Out-Null }
 Copy-Item (Join-Path $ScriptDir 'claude-ergo.ps1') $BinDir -Force
 Copy-Item (Join-Path $ScriptDir 'claude-ergo.cmd') $BinDir -Force
+Copy-Item (Join-Path $ScriptDir 'aws-keyfile-creds.ps1') $BinDir -Force
 if (-not $NoPath) {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (($userPath -split ';') -notcontains $BinDir) {

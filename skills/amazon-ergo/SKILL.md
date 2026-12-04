@@ -48,6 +48,9 @@ subagents (for example the bundled `ergo-executor` agent) so it runs on Ergo.
   `<profile>-azergo-creds` whose `credential_process` runs `aws configure export-credentials`.
 - `sso`: IAM Identity Center (`aws sso login`). Needs an AWS Organization.
 - `profile`: any other profile the user refreshes themselves; the launcher only checks it.
+- `keyfile`: an IAM access key and secret kept in a file (`accessKeyFile`). A helper profile
+  `<profile>-azergo-keyfile` runs `aws-keyfile-creds` as its `credential_process`, which reads the file on every call, so
+  the key is never copied. It uses SigV4 (Converse), so it works where an SCP denies `bedrock:CallWithBearerToken`.
 - `apikey`: an Amazon Bedrock API key. It comes from `AWS_BEARER_TOKEN_BEDROCK` or from `apiKeyFile` (the first
   `ABSK...`/`bedrock-api-key-...` token in the file), is read at proxy start, and is never copied or given to Claude
   Code. Ergo uses the OpenAI-compatible endpoint. An API key cannot list models, so hybrid needs explicit model IDs.
@@ -83,6 +86,7 @@ subagents (for example the bundled `ergo-executor` agent) so it runs on Ergo.
 | Symptom | Fix |
 |---|---|
 | `Token has expired` / `UnrecognizedClientException` | `claude-ergo login` |
+| 401 `bedrock:CallWithBearerToken` with `explicit deny in a service control policy` | the AWS Organization blocks API keys; switch to `keyfile`, `login` or `sso` |
 | `Invalid choice ... login` from the AWS CLI | AWS CLI is older than 2.32; update it |
 | 403 for an IAM user after `aws login` | attach `iam/ergo-permission-set-policy.json` to that IAM user or role |
 | 400 `in-region isn't supported` | use `global.` / `us.` profile (`ergoModel` in config) |

@@ -6,7 +6,7 @@
 # stops by itself when the last claude-ergo session exits.
 #
 #   claude-ergo [run] [--mode ergo|hybrid] [--profile P] [--region R] [--backend converse|openai]
-#               [--auth auto|login|sso|profile|apikey] [--api-key-file PATH] [--port N] [--keep-proxy] [--no-login] [--] [claude args...]
+#               [--auth auto|login|sso|profile|keyfile|apikey] [--access-key-file PATH] [--api-key-file PATH] [--port N] [--keep-proxy] [--no-login] [--] [claude args...]
 #   claude-ergo start|stop|restart|status|login|logs|doctor|config
 set -euo pipefail
 
@@ -44,6 +44,8 @@ PY
 PROFILE="${AZERGO_PROFILE:-$(cfg_get profile azergo)}"
 AUTH="${AZERGO_AUTH:-$(cfg_get authMethod auto)}"
 API_KEY_FILE="$(cfg_get apiKeyFile '')"
+ACCESS_KEY_FILE="$(cfg_get accessKeyFile '')"
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_API_KEY="${AWS_BEARER_TOKEN_BEDROCK:-}"   # captured before it is removed from Claude Code's environment
 REGION="${AZERGO_REGION:-$(cfg_get region us-west-2)}"
 MODE="${AZERGO_MODE:-$(cfg_get mode hybrid)}"
@@ -72,6 +74,7 @@ while [[ $# -gt 0 ]]; do
     --backend) BACKEND="$2"; shift 2;;
     --auth) AUTH="$2"; shift 2;;
     --api-key-file) API_KEY_FILE="$2"; AUTH=apikey; shift 2;;
+    --access-key-file) ACCESS_KEY_FILE="$2"; AUTH=keyfile; shift 2;;
     --port) PORT="$2"; shift 2;;
     --keep-proxy) KEEP_PROXY=true; shift;;
     --no-login) NO_LOGIN=1; shift;;
@@ -92,6 +95,7 @@ profile_keys() {
     inside && /=/ { k = $0; sub(/[[:space:]]*=.*/, "", k); gsub(/^[[:space:]]+/, "", k);
                     v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v); print k "=" v }' "$AWS_CFG"
 }
+if [[ "$AUTH" == auto && -n "$ACCESS_KEY_FILE" ]]; then AUTH=keyfile; fi
 if [[ "$AUTH" == auto && -n "$API_KEY_FILE" ]]; then AUTH=apikey; fi
 if [[ "$AUTH" == auto ]]; then
   keys="$(profile_keys "$PROFILE")"
@@ -99,7 +103,7 @@ if [[ "$AUTH" == auto ]]; then
   elif grep -qE '^sso_(session|start_url)=' <<<"$keys"; then AUTH=sso
   else AUTH=profile; fi
 fi
-[[ "$AUTH" =~ ^(login|sso|profile|apikey)$ ]] || die "Unknown auth method '$AUTH' (auto|login|sso|profile|apikey)"
+[[ "$AUTH" =~ ^(login|sso|profile|keyfile|apikey)$ ]] || die "Unknown auth method '$AUTH' (auto|login|sso|profile|keyfile|apikey)"
 
 # Bedrock API key for --auth apikey: AWS_BEARER_TOKEN_BEDROCK, or the first ABSK... /
 # bedrock-api-key-... token in apiKeyFile. Read at proxy start, handed only to the proxy.
@@ -129,9 +133,18 @@ set_section() {
 # its version and the CLI keeps renewing them from its refresh token.
 sdk_profile() {
   if [[ "$AUTH" == apikey ]]; then echo ""; return; fi
-  if [[ "$AUTH" != login ]]; then echo "$PROFILE"; return; fi
-  local name="${PROFILE}-azergo-creds" cp
-  cp="\"$(command -v aws)\" configure export-credentials --profile ${PROFILE} --format process"
+  local name cp
+  if [[ "$AUTH" == keyfile ]]; then
+    # IAM access key kept in a file: aws-keyfile-creds reads it on every call, so it is never copied.
+    [[ -n "$ACCESS_KEY_FILE" ]] || die "--auth keyfile needs accessKeyFile in $CONFIG (or --access-key-file PATH)."
+    [[ -x "$SELF_DIR/aws-keyfile-creds" ]] || die "Missing helper $SELF_DIR/aws-keyfile-creds. Re-run azergo-setup."
+    name="${PROFILE}-azergo-keyfile"
+    cp="\"$SELF_DIR/aws-keyfile-creds\" \"$ACCESS_KEY_FILE\""
+  elif [[ "$AUTH" != login ]]; then echo "$PROFILE"; return
+  else
+    name="${PROFILE}-azergo-creds"
+    cp="\"$(command -v aws)\" configure export-credentials --profile ${PROFILE} --format process"
+  fi
   local have; have="$(profile_keys "$name")"
   if ! grep -qxF "credential_process=$cp" <<<"$have" || ! grep -qxF "region=$REGION" <<<"$have"; then
     set_section "[profile $name]" "credential_process = $cp" "region = $REGION"
@@ -139,10 +152,18 @@ sdk_profile() {
   echo "$name"
 }
 
-aws_ok() { aws sts get-caller-identity --profile "$PROFILE" >/dev/null 2>&1; }
+aws_ok() {
+  local p="$PROFILE"; [[ "$AUTH" == keyfile ]] && p="$(sdk_profile)"
+  aws sts get-caller-identity --profile "$p" >/dev/null 2>&1
+}
 NO_LOGIN="${NO_LOGIN:-${AZERGO_NO_LOGIN:-}}"
 login() {
   if [[ "$AUTH" == apikey ]]; then api_key >/dev/null; return; fi   # nothing to sign in to
+  if [[ "$AUTH" == keyfile ]]; then
+    [[ -n "$NO_LOGIN" && "${1:-}" != force ]] && return
+    aws_ok || die "AWS rejected the access key in $ACCESS_KEY_FILE, or the file could not be read."
+    return
+  fi
   if [[ -n "$NO_LOGIN" && "${1:-}" != force ]]; then return; fi
   need aws "Install AWS CLI v2: https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"
   if [[ "${1:-}" != force ]] && aws_ok; then return; fi

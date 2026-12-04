@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# aws-keyfile-creds - AWS credential_process helper used by azergo's `keyfile` sign-in (macOS/Linux).
+#
+# Reads an IAM access key id (AKIA.../ASIA...) and its 40-character secret from a text file
+# and prints them in the credential_process JSON format. The key stays in that file: nothing
+# is cached, copied or logged. For ASIA keys a session token line (100+ chars) is passed through.
+#
+#   credential_process = /path/to/aws-keyfile-creds /path/to/keys.txt
+set -euo pipefail
+f="${1:?usage: aws-keyfile-creds FILE}"
+[[ -r "$f" ]] || { echo "azergo: cannot read access key file: $f" >&2; exit 1; }
+id="$(grep -oE '\b(AKIA|ASIA)[A-Z0-9]{16}\b' "$f" | head -n1 || true)"
+val() { sed -nE "s/^[[:space:]]*([A-Za-z _-]*[:=][[:space:]]*)?([A-Za-z0-9\/+=]{$1})[[:space:]]*\$/\2/p" "$f" | head -n1; }
+secret="$(val 40)"
+[[ -n "$id" && -n "$secret" ]] || { echo "azergo: no access key id (AKIA/ASIA...) and 40-character secret found in $f" >&2; exit 1; }
+token=""
+if [[ "$id" == ASIA* ]]; then token="$(val '100,')"; [[ "$token" == ABSK* ]] && token=""; fi
+if [[ -n "$token" ]]; then
+  printf '{"Version":1,"AccessKeyId":"%s","SecretAccessKey":"%s","SessionToken":"%s"}\n' "$id" "$secret" "$token"
+else
+  printf '{"Version":1,"AccessKeyId":"%s","SecretAccessKey":"%s"}\n' "$id" "$secret"
+fi

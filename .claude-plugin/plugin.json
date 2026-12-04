@@ -1,6 +1,6 @@
 {
   "name": "azergo",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Run Claude Code on Amazon Ergo-1.0 (Amazon Bedrock) with aws login (console sign-in) or IAM Identity Center auth, a single background launcher, and a hybrid Claude-plans / Ergo-executes mode.",
   "author": {
     "name": "mrgwaps",

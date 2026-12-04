@@ -79,6 +79,14 @@ Inside Claude Code you can run `/azergo:ergo-setup` instead.
 
 Already have a profile (`aws login`, SSO or anything else)? Use `.\scripts\azergo-setup.ps1 -UseExistingProfile -Profile my-profile`.
 
+**IAM access key kept in a file?** For example, a file on a NAS that holds an IAM user's access key ID and secret. azergo's `keyfile` sign-in reads the file every time AWS needs credentials, through a `credential_process` helper (`scripts/aws-keyfile-creds`). The key is never copied to the machine, the proxy config, or Claude Code:
+
+```powershell
+.\scripts\azergo-setup.ps1 -AuthMethod keyfile -AccessKeyFile \\nas\share\aws_keys.txt -Mode ergo
+```
+
+The file can hold other text too: the first `AKIA...`/`ASIA...` ID and the 40-character secret on its own line are used. It also works where an organization policy blocks Bedrock API keys (see Troubleshooting). Prefer `aws login` where you can, because access keys are long-lived.
+
 **Amazon Bedrock API key instead?** Keep the key in a text file. azergo reads it each time the proxy starts, never copies it, and never passes it to Claude Code:
 
 ```powershell
@@ -128,7 +136,8 @@ Set it to `anthropic` to use Anthropic's API instead. The proxy then reads `ANTH
 |---|---|---|
 | `--mode ergo\|hybrid` | `hybrid` | model routing |
 | `--profile NAME` | `azergo` | AWS CLI profile |
-| `--auth auto\|login\|sso\|profile\|apikey` | `auto` | how to sign in; `auto` reads it from config.json / the profile |
+| `--auth auto\|login\|sso\|profile\|keyfile\|apikey` | `auto` | how to sign in; `auto` reads it from config.json / the profile |
+| `--access-key-file PATH` | | use the IAM access key in PATH (implies `--auth keyfile`) |
 | `--api-key-file PATH` | | use the Bedrock API key in PATH (implies `--auth apikey`) |
 | `--region R` | `us-west-2` | Bedrock runtime region |
 | `--backend converse\|openai` | `converse` | `converse`: SigV4 with auto-refreshing credentials. `openai`: the documented `/openai/v1` endpoint with a short-term key minted from the profile, re-minted every 50 minutes |
@@ -147,6 +156,7 @@ just ask it things like *"why is Ergo returning 403?"*.
 ## Security notes
 
 - No long-term AWS keys are needed. With `aws login` or SSO, credentials are short-lived and refresh automatically.
+- With `keyfile`, the access key stays in your own file. The helper prints it only to the AWS SDK/CLI that asked (the standard `credential_process` contract), and it never reaches Claude Code.
 - With a Bedrock API key, the key stays in your own file. It is read at proxy start, passed only to the proxy process through its environment (never on a command line), and removed from Claude Code's environment. Prefer `aws login` where you can, because API keys are long-lived.
 - The proxy listens on `127.0.0.1` only and requires a random master key. The key is in
   `~/.azergo/master_key` (owner-only) and is passed to Claude Code as `ANTHROPIC_AUTH_TOKEN`.
@@ -159,7 +169,8 @@ just ask it things like *"why is Ergo returning 403?"*.
 |---|---|
 | `Token has expired` | `claude-ergo login` |
 | 400 `in-region isn't supported` | use the `global.` or `us.` inference profile |
-| 403 `AccessDeniedException` | attach the IAM policy to your permission set |
+| 403 `AccessDeniedException` | attach the IAM policy to your permission set or IAM user |
+| 401 `not authorized to perform: bedrock:CallWithBearerToken ... explicit deny in a service control policy` | your AWS Organization blocks Bedrock API keys; nothing in the account can change that. Use `keyfile`, `aws login` or SSO instead |
 | 429 `ThrottlingException` | Bedrock quota; retry or request an increase |
 | launcher settings ignored | remove `ANTHROPIC_MODEL` / `CLAUDE_CODE_USE_BEDROCK` from the `env` block of `~/.claude/settings.json` |
 | proxy won't start | `claude-ergo logs`. The first run downloads LiteLLM and can take a minute or two |
@@ -171,7 +182,7 @@ just ask it things like *"why is Ergo returning 403?"*.
 skills/amazon-ergo/SKILL.md
 commands/         ergo-setup, ergo-status, ergo-doctor, ergo-mode
 agents/           ergo-executor (execution subagent for hybrid mode)
-scripts/          claude-ergo(.ps1|.cmd), azergo-setup(.ps1|.sh)
+scripts/          claude-ergo(.ps1|.cmd), azergo-setup(.ps1|.sh), aws-keyfile-creds(.ps1)
 iam/              permission-set policy
 docs/             aws login guide, IAM Identity Center admin guide
 assets/           hero image (hero.html is its source)

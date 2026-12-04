@@ -16,10 +16,11 @@
 #                              openai: OpenAI-compatible endpoint with a short-term key minted from the profile.
 #   --port N                 Local proxy port. Default: 4000
 #   --keep-proxy             Leave the proxy running after Claude exits.
-#   --auth auto|sso|login|profile  How to sign in. sso: IAM Identity Center (aws sso login).
-#                            login: AWS Management Console sign-in (aws login). profile: any other
-#                            profile you refresh yourself. apikey: Amazon Bedrock API key.
-#                            auto (default) reads it from config.json / ~/.aws/config.
+#   --auth auto|login|sso|profile|keyfile|apikey  How to sign in. login: AWS Management Console
+#                            sign-in (aws login). sso: IAM Identity Center (aws sso login). profile: any
+#                            other profile you refresh yourself. keyfile: IAM access key kept in a file.
+#                            apikey: Amazon Bedrock API key. auto (default) reads config.json / ~/.aws/config.
+#   --access-key-file PATH   Use the IAM access key + secret in PATH (implies --auth keyfile).
 #   --api-key-file PATH      Use the Bedrock API key in PATH (implies --auth apikey).
 #   --no-login               Skip the AWS sign-in check (CI, or credentials from env vars).
 #
@@ -43,6 +44,7 @@ $Defaults = [ordered]@{
     profile         = 'azergo'
     authMethod      = 'auto'             # auto | login | sso | profile | apikey
     apiKeyFile      = ''                 # apikey: file holding the Bedrock API key (read at proxy start, never copied)
+    accessKeyFile   = ''                 # keyfile: file holding an IAM access key + secret (read on every use, never copied)
     region          = 'us-west-2'
     mode            = 'hybrid'
     backend         = 'converse'
@@ -106,7 +108,8 @@ function Get-UvExe {
 function Test-AwsSession($cfg) {
     $ErrorActionPreference = 'Continue'   # native stderr must not throw under PS 5.1
     $aws = Get-AwsExe
-    & $aws sts get-caller-identity --profile $cfg.profile --output json 2>$null | Out-Null
+    $p = if ($cfg.authMethod -eq 'keyfile') { Get-SdkProfile $cfg } else { $cfg.profile }
+    & $aws sts get-caller-identity --profile $p --output json 2>$null | Out-Null
     return ($LASTEXITCODE -eq 0)
 }
 
@@ -132,6 +135,11 @@ function Get-KeyPrint([string]$key) {
 function Invoke-Login($cfg, [switch]$Force) {
     $ErrorActionPreference = 'Continue'
     if ($cfg.authMethod -eq 'apikey') { [void](Get-BedrockApiKey $cfg); return }   # nothing to sign in to
+    if ($cfg.authMethod -eq 'keyfile') {
+        if ($script:NoLogin -and -not $Force) { return }
+        if (-not (Test-AwsSession $cfg)) { Fail "AWS rejected the access key in $($cfg.accessKeyFile), or the file could not be read. Check the file, and that the key is active in IAM." }
+        return
+    }
     if ($script:NoLogin -and -not $Force) { return }
     if (-not $Force -and (Test-AwsSession $cfg)) { return }
     $aws = Get-AwsExe
@@ -175,8 +183,9 @@ function Get-ProfileSettings([string]$name) {
 
 function Resolve-AuthMethod($cfg) {
     $m = [string]$cfg.authMethod
-    if ($m -in @('sso', 'login', 'profile', 'apikey')) { return $m }
-    if ($m -and $m -ne 'auto') { Fail "Unknown auth method '$m'. Use auto, sso, login, profile or apikey." }
+    if ($m -in @('sso', 'login', 'profile', 'apikey', 'keyfile')) { return $m }
+    if ($m -and $m -ne 'auto') { Fail "Unknown auth method '$m'. Use auto, sso, login, profile, keyfile or apikey." }
+    if ($cfg.accessKeyFile) { return 'keyfile' }
     if ($cfg.apiKeyFile) { return 'apikey' }
     $s = Get-ProfileSettings $cfg.profile
     if ($s.ContainsKey('login_session')) { return 'login' }
@@ -206,12 +215,26 @@ function Get-SdkProfile($cfg) {
     # as they are. Console sign-in (aws login) credentials are handed over through a helper
     # profile whose credential_process asks the AWS CLI for them, so boto3 refreshes them
     # whatever its version, and the CLI keeps renewing them from its refresh token.
+    # Access keys kept in a file (keyfile) go through a helper profile whose credential_process
+    # runs aws-keyfile-creds.ps1, which reads the file on every call: the key is never copied.
     if ($cfg.authMethod -eq 'apikey') { return '' }
-    if ($cfg.authMethod -ne 'login') { return $cfg.profile }
-    $name = "$($cfg.profile)-azergo-creds"
-    $want = @(
-        "credential_process = `"$(Get-AwsExe)`" configure export-credentials --profile $($cfg.profile) --format process",
-        "region = $($cfg.region)")
+    if ($cfg.authMethod -eq 'keyfile') {
+        $file = [string]$cfg.accessKeyFile
+        if (-not $file) { Fail 'authMethod keyfile needs accessKeyFile in ~/.azergo/config.json (or --access-key-file PATH).' }
+        $helper = Join-Path $PSScriptRoot 'aws-keyfile-creds.ps1'
+        if (-not (Test-Path -LiteralPath $helper)) { Fail "Missing helper $helper. Re-run azergo-setup to reinstall the launcher." }
+        $name = "$($cfg.profile)-azergo-keyfile"
+        $want = @(
+            "credential_process = powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$helper`" `"$file`"",
+            "region = $($cfg.region)")
+    } elseif ($cfg.authMethod -ne 'login') {
+        return $cfg.profile
+    } else {
+        $name = "$($cfg.profile)-azergo-creds"
+        $want = @(
+            "credential_process = `"$(Get-AwsExe)`" configure export-credentials --profile $($cfg.profile) --format process",
+            "region = $($cfg.region)")
+    }
     $have = Get-ProfileSettings $name
     if ($have['credential_process'] -ne ($want[0] -replace '^credential_process = ', '') -or $have['region'] -ne $cfg.region) {
         Set-IniSection (Get-AwsConfigPath) "[profile $name]" $want
@@ -456,6 +479,7 @@ function Show-Status($cfg) {
     } else {
         $aws = if (Test-AwsSession $cfg) { 'signed in' } else { 'NOT signed in (run: claude-ergo login)' }
         Write-Host "AWS session : $aws"
+        if ($cfg.authMethod -eq 'keyfile') { Write-Host "Key file    : $($cfg.accessKeyFile)" }
     }
     $h = Test-Health ([int]$cfg.port)
     if ($h -and $st) { Write-Host "Proxy       : running pid $($st.pid) on 127.0.0.1:$($st.port) ($($st.mode)/$($st.backend))" }
@@ -505,6 +529,7 @@ while ($i -lt $rest.Count) {
         '--backend'    { $overrides.backend = [string]$rest[$i + 1]; $i += 2; continue }
         '--auth'       { $overrides.authMethod = [string]$rest[$i + 1]; $i += 2; continue }
         '--api-key-file' { $overrides.apiKeyFile = [string]$rest[$i + 1]; $overrides.authMethod = 'apikey'; $i += 2; continue }
+        '--access-key-file' { $overrides.accessKeyFile = [string]$rest[$i + 1]; $overrides.authMethod = 'keyfile'; $i += 2; continue }
         '--port'       { $overrides.port = [int]$rest[$i + 1]; $i += 2; continue }
         '--keep-proxy' { $overrides.keepProxy = $true; $i += 1; continue }
         '--no-login'   { $script:NoLogin = $true; $i += 1; continue }
