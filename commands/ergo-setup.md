@@ -1,17 +1,25 @@
 ---
-description: Set up Amazon Ergo-1.0 for Claude Code (IAM Identity Center profile, Bedrock checks, claude-ergo launcher)
-argument-hint: "[--mode hybrid|ergo] [--profile NAME] [--region REGION] [--use-existing-profile]"
+description: Set up Amazon Ergo-1.0 for Claude Code (aws login or IAM Identity Center profile, Bedrock checks, claude-ergo launcher)
+argument-hint: "[--auth login|sso] [--mode hybrid|ergo] [--profile NAME] [--region REGION] [--use-existing-profile]"
 ---
 
 Help the user set up azergo. Use the `amazon-ergo` skill for background.
 
-1. Ask for anything missing that the setup script needs, unless they pass `--use-existing-profile`:
-   the IAM Identity Center start URL, the Identity Center region, the AWS account ID, the
-   permission set name, and the Bedrock region (default `us-west-2`). If they have no
-   Identity Center yet, point them to `${CLAUDE_PLUGIN_ROOT}/docs/iam-identity-center.md`.
-2. Run the setup script non-interactively with every value as a flag:
-   - Windows: `powershell -NoProfile -ExecutionPolicy Bypass -File "${CLAUDE_PLUGIN_ROOT}/scripts/azergo-setup.ps1" -Profile <p> -SsoStartUrl <url> -SsoRegion <r> -AccountId <id> -RoleName <role> -Region <region> -Mode <mode> $ARGUMENTS`
-   - macOS/Linux: `bash "${CLAUDE_PLUGIN_ROOT}/scripts/azergo-setup.sh" --profile <p> --sso-start-url <url> --sso-region <r> --account-id <id> --role-name <role> --region <region> --mode <mode> $ARGUMENTS`
-   `aws sso login` opens the user's browser. Tell them to finish the sign-in there.
+1. Pick the sign-in method:
+   - **login** (default): `aws login` with their normal AWS console sign-in. It needs no AWS
+     Organization or IAM Identity Center and works on personal and free-tier accounts. It needs
+     AWS CLI 2.32+. See `${CLAUDE_PLUGIN_ROOT}/docs/aws-login.md`.
+   - **sso**: IAM Identity Center. Only if they already have it. Ask for the start URL, the
+     Identity Center region, the AWS account ID and the permission set name. See
+     `${CLAUDE_PLUGIN_ROOT}/docs/iam-identity-center.md`.
+   - With `--use-existing-profile`, the script detects the method from the profile.
+2. Run the setup script non-interactively, with the Bedrock region (default `us-west-2`) and
+   the mode:
+   - Windows, login: `powershell -NoProfile -ExecutionPolicy Bypass -File "${CLAUDE_PLUGIN_ROOT}/scripts/azergo-setup.ps1" -AuthMethod login -Profile <p> -Region <region> -Mode <mode>`
+   - Windows, sso: add `-AuthMethod sso -SsoStartUrl <url> -SsoRegion <r> -AccountId <id> -RoleName <role>`
+   - macOS/Linux: `bash "${CLAUDE_PLUGIN_ROOT}/scripts/azergo-setup.sh" --auth login --profile <p> --region <region> --mode <mode>`
+     (for sso add `--auth sso --sso-start-url <url> --sso-region <r> --account-id <id> --role-name <role>`)
+   Pass any extra `$ARGUMENTS` through. The sign-in opens the user's browser; tell them to
+   approve it there.
 3. Report what the script found (signed-in identity, Ergo visibility, hybrid models), then tell
    them to open a new terminal and run `claude-ergo`, or `claude-ergo doctor` for a smoke test.

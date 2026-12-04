@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>Run Claude Code on Amazon Ergo-1.0 with one command.</b><br>
-  IAM Identity Center sign-in · a background proxy you never have to manage · a hybrid mode where Claude plans and Ergo executes.
+  Sign in with your AWS console login (or IAM Identity Center) · a background proxy you never have to manage · a hybrid mode where Claude plans and Ergo executes.
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@ proxy, one for Claude) and a **long-term Bedrock API key** in your environment. 
 | | AWS guide | azergo |
 |---|---|---|
 | Terminals | 2 (proxy + client) | **1**: `claude-ergo` starts the proxy in the background, reuses it across sessions, and stops it when the last session exits |
-| Auth | long-term `AWS_BEARER_TOKEN_BEDROCK` | **IAM Identity Center / AWS CLI SSO profile**: short-lived credentials that refresh automatically, re-login when expired |
+| Auth | long-term `AWS_BEARER_TOKEN_BEDROCK` | **`aws login`** (your normal console sign-in; no Organization or paid plan) or **IAM Identity Center**: short-lived credentials that refresh automatically, re-login when expired |
 | Proxy key | fixed `sk-ergo-local` | random per-install key, owner-only file permissions, bound to `127.0.0.1` |
 | Models | everything on Ergo | `ergo` mode **or** `hybrid`: Claude Opus/Sonnet plan, Ergo runs subagents and background tasks |
 | OS | bash | Windows (PowerShell/cmd) **and** macOS/Linux (bash) |
@@ -34,9 +34,9 @@ proxy, one for Claude) and a **long-term Bedrock API key** in your environment. 
 
 ```
  claude-ergo
-   ├─ aws sso login --profile azergo        (only when the SSO session expired)
+   ├─ aws login | aws sso login             (only when the session expired)
    ├─ LiteLLM proxy  127.0.0.1:4000          (background, hidden, reused, auto-stopped)
-   │     ├─ global.amazon.ergo-1.0  ──► Bedrock Converse (SigV4, SSO profile)
+   │     ├─ global.amazon.ergo-1.0  ──► Bedrock Converse (SigV4, your profile)
    │     └─ claude-opus / sonnet    ──► Bedrock (same profile) or Anthropic API   [hybrid]
    └─ claude                                 (ANTHROPIC_BASE_URL → proxy, per-mode model env)
 ```
@@ -45,7 +45,7 @@ proxy, one for Claude) and a **long-term Bedrock API key** in your environment. 
 
 **Prerequisites:** [Claude Code](https://code.claude.com/docs), [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html),
 [uv](https://docs.astral.sh/uv/getting-started/installation/). The setup script installs the AWS CLI and uv on Windows if they are missing.
-Your AWS admin needs to have finished the [IAM Identity Center setup](docs/iam-identity-center.md) (about 5 minutes).
+No AWS admin setup is needed for the default `aws login` path. You only need AWS CLI 2.32+ and Bedrock access for your console identity ([details](docs/aws-login.md)). Teams on AWS Organizations can use [IAM Identity Center](docs/iam-identity-center.md) instead.
 
 ### 1. Install the plugin
 
@@ -71,12 +71,13 @@ git clone https://github.com/Mrgwaps/azergo.git
 cd azergo && ./scripts/azergo-setup.sh
 ```
 
-The setup script asks for your SSO start URL, Identity Center region, account ID and permission set,
-writes an `azergo` profile to `~/.aws/config`, and opens the browser for sign-in. It then checks that
+By default the setup script adds an `azergo` profile to `~/.aws/config` and runs `aws login`. A browser opens on the
+normal AWS console sign-in page, where you approve the request. With `-AuthMethod sso` (`--auth sso`) it asks for your
+SSO start URL, Identity Center region, account ID and permission set instead. It then checks that
 Ergo is visible, finds Claude inference profiles for hybrid mode, and puts `claude-ergo` on your PATH.
 Inside Claude Code you can run `/azergo:ergo-setup` instead.
 
-Already have an SSO profile? Use `.\scripts\azergo-setup.ps1 -UseExistingProfile -Profile my-profile`.
+Already have a profile (`aws login`, SSO or anything else)? Use `.\scripts\azergo-setup.ps1 -UseExistingProfile -Profile my-profile`.
 
 ### 3. Code
 
@@ -101,7 +102,7 @@ Claude does the reasoning-heavy planning and review. The token-heavy execution g
 $1 / $3 per million tokens. The plugin ships an `ergo-executor` subagent built for running a planned
 step end to end.
 
-The planner runs on **Bedrock** with the same SSO profile by default (`plannerProvider: bedrock`).
+The planner runs on **Bedrock** with the same AWS profile by default (`plannerProvider: bedrock`).
 Set it to `anthropic` to use Anthropic's API instead. The proxy then reads `ANTHROPIC_API_KEY`.
 
 ## Commands and options
@@ -110,17 +111,18 @@ Set it to `anthropic` to use Anthropic's API instead. The proxy then reads `ANTH
 |---|---|
 | `claude-ergo [run]` | sign in if needed → start/reuse the proxy → launch Claude Code |
 | `claude-ergo start` / `stop` / `restart` | manage the background proxy yourself |
-| `claude-ergo status` | SSO session, proxy, mode, sessions |
-| `claude-ergo login` | force `aws sso login` |
+| `claude-ergo status` | sign-in method and session, proxy, mode, sessions |
+| `claude-ergo login` | sign in again (`aws login` or `aws sso login`) |
 | `claude-ergo logs` | tail the proxy logs |
 | `claude-ergo doctor` | send test requests to Ergo (and the planner in hybrid mode) |
 
 | Flag | Default | |
 |---|---|---|
 | `--mode ergo\|hybrid` | `hybrid` | model routing |
-| `--profile NAME` | `azergo` | AWS CLI SSO profile |
+| `--profile NAME` | `azergo` | AWS CLI profile |
+| `--auth auto\|login\|sso\|profile` | `auto` | how to sign in; `auto` reads it from the profile |
 | `--region R` | `us-west-2` | Bedrock runtime region |
-| `--backend converse\|openai` | `converse` | `converse`: SigV4 with auto-refreshing SSO credentials. `openai`: the documented `/openai/v1` endpoint with a short-term key minted from the profile, re-minted every 50 minutes |
+| `--backend converse\|openai` | `converse` | `converse`: SigV4 with auto-refreshing credentials. `openai`: the documented `/openai/v1` endpoint with a short-term key minted from the profile, re-minted every 50 minutes |
 | `--port N` | `4000` | local proxy port |
 | `--keep-proxy` | off | keep the proxy running after Claude exits |
 
@@ -135,7 +137,7 @@ just ask it things like *"why is Ergo returning 403?"*.
 
 ## Security notes
 
-- No long-term AWS keys or Bedrock API keys are needed or stored. Credentials come from the AWS SSO cache.
+- No long-term AWS keys or Bedrock API keys are needed or stored. Credentials are short-lived and come from `aws login` or the SSO cache.
 - The proxy listens on `127.0.0.1` only and requires a random master key. The key is in
   `~/.azergo/master_key` (owner-only) and is passed to Claude Code as `ANTHROPIC_AUTH_TOKEN`.
 - `ANTHROPIC_API_KEY` and `AWS_BEARER_TOKEN_BEDROCK` are removed from the Claude Code process environment.
@@ -161,7 +163,7 @@ commands/         ergo-setup, ergo-status, ergo-doctor, ergo-mode
 agents/           ergo-executor (execution subagent for hybrid mode)
 scripts/          claude-ergo(.ps1|.cmd), azergo-setup(.ps1|.sh)
 iam/              permission-set policy
-docs/             IAM Identity Center admin guide
+docs/             aws login guide, IAM Identity Center admin guide
 assets/           hero image (hero.html is its source)
 ```
 

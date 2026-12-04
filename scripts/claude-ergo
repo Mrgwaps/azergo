@@ -2,11 +2,11 @@
 # claude-ergo - one-command launcher for Claude Code on Amazon Ergo-1.0 (Amazon Bedrock), macOS/Linux.
 #
 # Starts (or reuses) a LiteLLM proxy in the background, authenticated with your AWS
-# IAM Identity Center (SSO) profile, then launches Claude Code pointed at it. The proxy
+# CLI profile (console sign-in via aws login, or IAM Identity Center), then launches Claude Code pointed at it. The proxy
 # stops by itself when the last claude-ergo session exits.
 #
 #   claude-ergo [run] [--mode ergo|hybrid] [--profile P] [--region R] [--backend converse|openai]
-#               [--port N] [--keep-proxy] [--no-login] [--] [claude args...]
+#               [--auth auto|login|sso|profile] [--port N] [--keep-proxy] [--no-login] [--] [claude args...]
 #   claude-ergo start|stop|restart|status|login|logs|doctor|config
 set -euo pipefail
 
@@ -42,6 +42,7 @@ PY
 }
 
 PROFILE="${AZERGO_PROFILE:-$(cfg_get profile azergo)}"
+AUTH="${AZERGO_AUTH:-$(cfg_get authMethod auto)}"
 REGION="${AZERGO_REGION:-$(cfg_get region us-west-2)}"
 MODE="${AZERGO_MODE:-$(cfg_get mode hybrid)}"
 BACKEND="${AZERGO_BACKEND:-$(cfg_get backend converse)}"
@@ -67,6 +68,7 @@ while [[ $# -gt 0 ]]; do
     --profile) PROFILE="$2"; shift 2;;
     --region) REGION="$2"; shift 2;;
     --backend) BACKEND="$2"; shift 2;;
+    --auth) AUTH="$2"; shift 2;;
     --port) PORT="$2"; shift 2;;
     --keep-proxy) KEEP_PROXY=true; shift;;
     --no-login) NO_LOGIN=1; shift;;
@@ -78,14 +80,62 @@ done
 
 need() { command -v "$1" >/dev/null || die "$1 not found. $2"; }
 
+AWS_CFG="${AWS_CONFIG_FILE:-$HOME/.aws/config}"
+# Print the keys of [profile NAME] from the AWS config file as key=value lines.
+profile_keys() {
+  [[ -f "$AWS_CFG" ]] || return 0
+  awk -v h="[profile $1]" '
+    /^[[:space:]]*\[/ { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); inside = ($0 == h); next }
+    inside && /=/ { k = $0; sub(/[[:space:]]*=.*/, "", k); gsub(/^[[:space:]]+/, "", k);
+                    v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v); print k "=" v }' "$AWS_CFG"
+}
+if [[ "$AUTH" == auto ]]; then
+  keys="$(profile_keys "$PROFILE")"
+  if grep -q '^login_session=' <<<"$keys"; then AUTH=login
+  elif grep -qE '^sso_(session|start_url)=' <<<"$keys"; then AUTH=sso
+  else AUTH=profile; fi
+fi
+[[ "$AUTH" =~ ^(login|sso|profile)$ ]] || die "Unknown auth method '$AUTH' (auto|login|sso|profile)"
+
+# Replace (or append) one [section] in the AWS config file.
+set_section() {
+  local header="$1"; shift
+  mkdir -p "$(dirname "$AWS_CFG")"; touch "$AWS_CFG"
+  local tmp; tmp="$(mktemp)"
+  awk -v h="$header" '
+    /^[[:space:]]*\[/ { t = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", t); skip = (t == h) }
+    !skip { print }' "$AWS_CFG" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}' > "$tmp"
+  { cat "$tmp"; [[ -s "$tmp" ]] && echo; echo "$header"; printf '%s\n' "$@"; } > "$AWS_CFG"
+  rm -f "$tmp"
+}
+
+# Profile that LiteLLM (boto3) signs with. aws login credentials are passed through a helper
+# profile whose credential_process asks the AWS CLI for them, so boto3 refreshes them whatever
+# its version and the CLI keeps renewing them from its refresh token.
+sdk_profile() {
+  if [[ "$AUTH" != login ]]; then echo "$PROFILE"; return; fi
+  local name="${PROFILE}-azergo-creds" cp
+  cp="\"$(command -v aws)\" configure export-credentials --profile ${PROFILE} --format process"
+  local have; have="$(profile_keys "$name")"
+  if ! grep -qxF "credential_process=$cp" <<<"$have" || ! grep -qxF "region=$REGION" <<<"$have"; then
+    set_section "[profile $name]" "credential_process = $cp" "region = $REGION"
+  fi
+  echo "$name"
+}
+
 aws_ok() { aws sts get-caller-identity --profile "$PROFILE" >/dev/null 2>&1; }
 NO_LOGIN="${NO_LOGIN:-${AZERGO_NO_LOGIN:-}}"
 login() {
   if [[ -n "$NO_LOGIN" && "${1:-}" != force ]]; then return; fi
   need aws "Install AWS CLI v2: https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"
   if [[ "${1:-}" != force ]] && aws_ok; then return; fi
-  say "Signing in to IAM Identity Center for profile '$PROFILE' (browser will open)..."
-  aws sso login --profile "$PROFILE" || true
+  case "$AUTH" in
+    login) say "Signing in with your AWS console login for profile '$PROFILE' (browser will open)..."
+           aws login --profile "$PROFILE" --region "$REGION" || true;;
+    sso)   say "Signing in to IAM Identity Center for profile '$PROFILE' (browser will open)..."
+           aws sso login --profile "$PROFILE" || true;;
+    *)     die "Credentials for profile '$PROFILE' are missing or expired. Refresh them, or use --auth login.";;
+  esac
   aws_ok || die "AWS sign-in failed for profile '$PROFILE'. Run azergo-setup first."
   ok "AWS session OK."
 }
@@ -113,7 +163,7 @@ EOF
   - model_name: ${ERGO}
     litellm_params:
       model: bedrock/converse/${ERGO}
-      aws_profile_name: ${PROFILE}
+      aws_profile_name: ${SDK_PROFILE}
       aws_region_name: ${REGION}
 EOF
   fi
@@ -133,7 +183,7 @@ EOF
   - model_name: ${name}
     litellm_params:
       model: bedrock/${id}
-      aws_profile_name: ${PROFILE}
+      aws_profile_name: ${SDK_PROFILE}
       aws_region_name: ${REGION}
 EOF
   fi
@@ -169,13 +219,14 @@ stop_proxy() {
 
 mint_key() {
   need uv "Install uv: curl -LsSf https://astral.sh/uv/install.sh | sh"
-  AWS_PROFILE="$PROFILE" uv run --quiet --no-project --with aws-bedrock-token-generator python -c \
+  AWS_PROFILE="$SDK_PROFILE" uv run --quiet --no-project --with aws-bedrock-token-generator python -c \
     "from aws_bedrock_token_generator import provide_token; print(provide_token(region='${REGION}'))" | tail -n1
 }
 
 start_proxy() {
   need uv "Install uv: curl -LsSf https://astral.sh/uv/install.sh | sh"
   need curl ""
+  SDK_PROFILE="$(sdk_profile)"
   local hash; hash="$(write_yaml)"
   if healthy; then
     local stale=false minted; minted="$(state_get minted)"
@@ -190,7 +241,7 @@ start_proxy() {
   say "Starting LiteLLM proxy in the background on 127.0.0.1:$PORT (first run downloads LiteLLM)..."
   local launcher=(nohup)
   command -v setsid >/dev/null && launcher=(setsid nohup)
-  env AWS_PROFILE="$PROFILE" AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION" PYTHONIOENCODING=utf-8 PYTHONUTF8=1 ${extra_env[@]+"${extra_env[@]}"} \
+  env AWS_PROFILE="$SDK_PROFILE" AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION" PYTHONIOENCODING=utf-8 PYTHONUTF8=1 ${extra_env[@]+"${extra_env[@]}"} \
     "${launcher[@]}" uv tool run --from 'litellm[proxy]' litellm --config "$YAML" --host 127.0.0.1 --port "$PORT" \
     >"$LOGS/proxy.out.log" 2>"$LOGS/proxy.err.log" </dev/null &
   local pid=$!
@@ -248,7 +299,7 @@ case "$ACTION" in
   stop)    stop_proxy;;
   restart) stop_proxy quiet; login; start_proxy;;
   status)
-    echo "Mode: $MODE  backend: $BACKEND  profile: $PROFILE  region: $REGION  ergo: $ERGO"
+    echo "Mode: $MODE  backend: $BACKEND  auth: $AUTH  profile: $PROFILE  region: $REGION  ergo: $ERGO"
     if aws_ok; then echo "AWS session: signed in"; else echo "AWS session: NOT signed in (claude-ergo login)"; fi
     if healthy; then echo "Proxy: running pid $(state_get pid) on 127.0.0.1:$PORT"; else echo "Proxy: stopped"; fi;;
   logs)    tail -n 60 "$LOGS/proxy.err.log" 2>/dev/null; tail -n 20 "$LOGS/proxy.out.log" 2>/dev/null;;

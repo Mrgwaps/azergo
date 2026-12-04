@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# azergo-setup.sh - one-time setup on macOS/Linux: IAM Identity Center profile, Bedrock checks,
+# azergo-setup.sh - one-time setup on macOS/Linux: AWS CLI profile (aws login by default, or IAM Identity Center), Bedrock checks,
 # hybrid model discovery, and installing `claude-ergo` into ~/.local/bin.
 #
-#   ./azergo-setup.sh [--profile azergo] [--sso-start-url URL] [--sso-region us-east-1]
+#   ./azergo-setup.sh [--auth login|sso|profile] [--profile azergo] [--sso-start-url URL] [--sso-region us-east-1]
 #                     [--account-id 123456789012] [--role-name BedrockErgoUser] [--region us-west-2]
 #                     [--mode hybrid|ergo] [--backend converse|openai] [--planner bedrock|anthropic]
 #                     [--main-model opusplan|opus|sonnet] [--use-existing-profile]
 set -euo pipefail
-PROFILE=azergo REGION=us-west-2 MODE=hybrid BACKEND=converse PLANNER=bedrock MAIN=opusplan
+AUTH=login PROFILE=azergo REGION=us-west-2 MODE=hybrid BACKEND=converse PLANNER=bedrock MAIN=opusplan
 START_URL="" SSO_REGION="" ACCOUNT="" ROLE="" EXISTING=false OPUS="" SONNET=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -17,6 +17,7 @@ while [[ $# -gt 0 ]]; do
     --mode) MODE="$2"; shift 2;;               --backend) BACKEND="$2"; shift 2;;
     --planner) PLANNER="$2"; shift 2;;         --main-model) MAIN="$2"; shift 2;;
     --opus-model) OPUS="$2"; shift 2;;         --sonnet-model) SONNET="$2"; shift 2;;
+    --auth) AUTH="$2"; AUTH_SET=1; shift 2;;
     --use-existing-profile) EXISTING=true; shift;;
     *) echo "unknown option $1" >&2; exit 2;;
   esac
@@ -29,7 +30,34 @@ command -v aws >/dev/null || { echo "Install AWS CLI v2 first: https://docs.aws.
 command -v uv  >/dev/null || { say "Installing uv..."; curl -LsSf https://astral.sh/uv/install.sh | sh; }
 command -v python3 >/dev/null || { echo "python3 is required"; exit 1; }
 
-if [[ "$EXISTING" != true ]]; then
+if [[ "$EXISTING" == true && -z "${AUTH_SET:-}" ]]; then
+  sect="$(awk -v h="[profile $PROFILE]" '/^[[:space:]]*\[/{i=($0==h);next} i' ~/.aws/config 2>/dev/null || true)"
+  if grep -q '^login_session' <<<"$sect"; then AUTH=login
+  elif grep -qE '^sso_(session|start_url)' <<<"$sect"; then AUTH=sso
+  else AUTH=profile; fi
+fi
+if [[ "$AUTH" == login && "$EXISTING" != true ]]; then
+  # aws login (console credentials) needs AWS CLI 2.32+. No Organization / Identity Center required.
+  v="$(aws --version 2>&1 | sed -n 's#^aws-cli/\([0-9]*\)\.\([0-9]*\).*#\1 \2#p')"
+  read -r maj min <<<"${v:-0 0}"
+  (( maj > 2 || (maj == 2 && min >= 32) )) || { echo "aws login needs AWS CLI 2.32+; please update the AWS CLI."; exit 1; }
+  if ! awk -v h="[profile $PROFILE]" '/^[[:space:]]*\[/{i=($0==h)} i && /^login_session/{f=1} END{exit !f}' ~/.aws/config 2>/dev/null; then
+    mkdir -p ~/.aws
+    python3 - ~/.aws/config "$PROFILE" "$REGION" <<'PY'
+import sys, re, os
+path, prof, reg = sys.argv[1:]
+src = open(path).read().splitlines() if os.path.exists(path) else []
+out, skip = [], False
+for l in src:
+    if re.match(r"\s*\[", l): skip = l.strip() == f"[profile {prof}]"
+    if not skip: out.append(l)
+while out and not out[-1].strip(): out.pop()
+out += ["", f"[profile {prof}]", f"region = {reg}", "output = json"]
+open(path, "w").write("\n".join(out).lstrip("\n") + "\n")
+PY
+    say "Prepared [profile $PROFILE] for console sign-in (aws login)"
+  fi
+elif [[ "$AUTH" == sso && "$EXISTING" != true ]]; then
   START_URL="$(ask 'SSO start URL' "$START_URL")"
   SSO_REGION="$(ask 'IAM Identity Center region' "$SSO_REGION" us-east-1)"
   ACCOUNT="$(ask 'AWS account ID' "$ACCOUNT")"
@@ -54,7 +82,13 @@ PY
   say "Wrote [profile $PROFILE] to ~/.aws/config"
 fi
 
-aws sts get-caller-identity --profile "$PROFILE" >/dev/null 2>&1 || aws sso login --profile "$PROFILE"
+if ! aws sts get-caller-identity --profile "$PROFILE" >/dev/null 2>&1; then
+  case "$AUTH" in
+    login) aws login --profile "$PROFILE" --region "$REGION";;
+    sso)   aws sso login --profile "$PROFILE";;
+    *)     echo "Profile '$PROFILE' has no valid credentials; refresh them or use --auth login"; exit 1;;
+  esac
+fi
 say "Signed in as $(aws sts get-caller-identity --profile "$PROFILE" --query Arn --output text)"
 aws bedrock get-inference-profile --inference-profile-identifier global.amazon.ergo-1.0 --profile "$PROFILE" --region "$REGION" >/dev/null 2>&1 \
   && say "Amazon Ergo-1.0 is visible in this account." || say "Could not read global.amazon.ergo-1.0 in $REGION (check model access / IAM policy)."
@@ -72,7 +106,7 @@ python3 - ~/.azergo/config.json <<PY
 import json, os, sys
 p = sys.argv[1]
 c = json.load(open(p)) if os.path.exists(p) else {}
-c.update(profile="$PROFILE", region="$REGION", mode="$MODE", backend="$BACKEND", plannerProvider="$PLANNER", mainModel="$MAIN")
+c.update(profile="$PROFILE", authMethod="$AUTH", region="$REGION", mode="$MODE", backend="$BACKEND", plannerProvider="$PLANNER", mainModel="$MAIN")
 if "$OPUS": c["opusModel"] = "$OPUS"
 if "$SONNET": c["sonnetModel"] = "$SONNET"
 json.dump(c, open(p, "w"), indent=2)

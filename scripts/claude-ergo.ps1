@@ -1,7 +1,7 @@
 # claude-ergo.ps1 - one-command launcher for Claude Code on Amazon Ergo-1.0 (Amazon Bedrock)
 #
 # Starts (or reuses) a LiteLLM proxy in the background, authenticated with your
-# AWS IAM Identity Center (SSO) profile, then launches Claude Code pointed at it.
+# AWS CLI profile (IAM Identity Center or console sign-in), then launches Claude Code pointed at it.
 # The proxy stops by itself when the last claude-ergo session exits.
 #
 # Usage:
@@ -10,14 +10,16 @@
 #
 # Launcher options (override ~/.azergo/config.json for this run):
 #   --mode ergo|hybrid       ergo: everything on Ergo. hybrid: Claude plans, Ergo executes subagents.
-#   --profile NAME           AWS CLI profile (IAM Identity Center / SSO). Default: azergo
+#   --profile NAME           AWS CLI profile (IAM Identity Center or aws login). Default: azergo
 #   --region REGION          Bedrock runtime region. Default: us-west-2
 #   --backend converse|openai  converse: SigV4 with auto-refreshing SSO creds (default).
 #                              openai: OpenAI-compatible endpoint with a short-term key minted from the profile.
 #   --port N                 Local proxy port. Default: 4000
 #   --keep-proxy             Leave the proxy running after Claude exits.
-#   --no-login               Skip the AWS SSO session check (CI, or credentials from env vars).
-#   --no-login               Skip the AWS SSO session check (CI / credentials from env).
+#   --auth auto|sso|login|profile  How to sign in. sso: IAM Identity Center (aws sso login).
+#                            login: AWS Management Console sign-in (aws login). profile: any other
+#                            profile you refresh yourself. auto (default) reads it from ~/.aws/config.
+#   --no-login               Skip the AWS sign-in check (CI, or credentials from env vars).
 #
 # Anything the launcher does not recognise is passed through to `claude`.
 # Use `--` to pass everything after it verbatim.
@@ -37,6 +39,7 @@ $ErrLog      = Join-Path $LogDir 'proxy.err.log'
 
 $Defaults = [ordered]@{
     profile         = 'azergo'
+    authMethod      = 'auto'             # auto | sso | login | profile
     region          = 'us-west-2'
     mode            = 'hybrid'
     backend         = 'converse'
@@ -109,14 +112,87 @@ function Invoke-Login($cfg, [switch]$Force) {
     if ($script:NoLogin -and -not $Force) { return }
     if (-not $Force -and (Test-AwsSession $cfg)) { return }
     $aws = Get-AwsExe
-    Write-Az "Signing in to IAM Identity Center for profile '$($cfg.profile)' (a browser window will open)..."
-    & $aws sso login --profile $cfg.profile
+    switch ($cfg.authMethod) {
+        'sso' {
+            Write-Az "Signing in to IAM Identity Center for profile '$($cfg.profile)' (a browser window will open)..."
+            & $aws sso login --profile $cfg.profile
+        }
+        'login' {
+            Write-Az "Signing in with your AWS console login for profile '$($cfg.profile)' (a browser window will open)..."
+            & $aws login --profile $cfg.profile --region $cfg.region
+        }
+        default {
+            Fail "Credentials for profile '$($cfg.profile)' are missing or expired. Refresh them, or set authMethod to sso or login (azergo-setup -AuthMethod login)."
+        }
+    }
     if ($LASTEXITCODE -ne 0 -or -not (Test-AwsSession $cfg)) {
         Fail "AWS sign-in failed for profile '$($cfg.profile)'. Run azergo-setup first, or check ~/.aws/config."
     }
     Write-Az 'AWS session OK.' 'Green'
 }
 
+function Get-AwsConfigPath {
+    if ($env:AWS_CONFIG_FILE) { return $env:AWS_CONFIG_FILE }
+    return (Join-Path $HOME '.aws\config')
+}
+
+function Get-ProfileSettings([string]$name) {
+    # Keys of [profile NAME] (or [default]) in the AWS config file.
+    $h = @{}
+    $path = Get-AwsConfigPath
+    if (-not (Test-Path $path)) { return $h }
+    $header = if ($name -eq 'default') { '[default]' } else { "[profile $name]" }
+    $in = $false
+    foreach ($l in Get-Content $path) {
+        if ($l -match '^\s*\[') { $in = ($l.Trim() -eq $header); continue }
+        if ($in -and $l -match '^\s*([A-Za-z0-9_]+)\s*=\s*(.*)$') { $h[$Matches[1]] = $Matches[2].Trim() }
+    }
+    return $h
+}
+
+function Resolve-AuthMethod($cfg) {
+    $m = [string]$cfg.authMethod
+    if ($m -in @('sso', 'login', 'profile')) { return $m }
+    if ($m -and $m -ne 'auto') { Fail "Unknown auth method '$m'. Use auto, sso, login or profile." }
+    $s = Get-ProfileSettings $cfg.profile
+    if ($s.ContainsKey('login_session')) { return 'login' }
+    if ($s.ContainsKey('sso_session') -or $s.ContainsKey('sso_start_url')) { return 'sso' }
+    return 'profile'
+}
+
+function Set-IniSection([string]$path, [string]$header, [string[]]$lines) {
+    # Replace (or append) one [section] in an AWS-style INI file, leaving the rest untouched.
+    $dir = Split-Path $path
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $src = if (Test-Path $path) { @(Get-Content $path) } else { @() }
+    $out = New-Object System.Collections.Generic.List[string]
+    $skip = $false
+    foreach ($l in $src) {
+        if ($l -match '^\s*\[') { $skip = ($l.Trim() -eq $header) }
+        if (-not $skip) { $out.Add($l) }
+    }
+    while ($out.Count -and -not $out[$out.Count - 1].Trim()) { $out.RemoveAt($out.Count - 1) }
+    if ($out.Count) { $out.Add('') }
+    $out.Add($header); foreach ($l in $lines) { $out.Add($l) }
+    Set-Content -Path $path -Value $out -Encoding ascii
+}
+
+function Get-SdkProfile($cfg) {
+    # The profile LiteLLM (boto3) signs Bedrock calls with. SSO and plain profiles are used
+    # as they are. Console sign-in (aws login) credentials are handed over through a helper
+    # profile whose credential_process asks the AWS CLI for them, so boto3 refreshes them
+    # whatever its version, and the CLI keeps renewing them from its refresh token.
+    if ($cfg.authMethod -ne 'login') { return $cfg.profile }
+    $name = "$($cfg.profile)-azergo-creds"
+    $want = @(
+        "credential_process = `"$(Get-AwsExe)`" configure export-credentials --profile $($cfg.profile) --format process",
+        "region = $($cfg.region)")
+    $have = Get-ProfileSettings $name
+    if ($have['credential_process'] -ne ($want[0] -replace '^credential_process = ', '') -or $have['region'] -ne $cfg.region) {
+        Set-IniSection (Get-AwsConfigPath) "[profile $name]" $want
+    }
+    return $name
+}
 function Get-MasterKey {
     if (-not (Test-Path $KeyPath)) {
         $bytes = New-Object byte[] 24
@@ -145,7 +221,7 @@ function Get-ErgoEntry($cfg) {
   - model_name: $($cfg.ergoModel)
     litellm_params:
       model: bedrock/converse/$($cfg.ergoModel)
-      aws_profile_name: $($cfg.profile)
+      aws_profile_name: $($cfg.sdkProfile)
       aws_region_name: $($cfg.region)
 "@
 }
@@ -164,7 +240,7 @@ function Get-PlannerEntry($cfg, [string]$name, [string]$bedrockId) {
   - model_name: $name
     litellm_params:
       model: bedrock/$bedrockId
-      aws_profile_name: $($cfg.profile)
+      aws_profile_name: $($cfg.sdkProfile)
       aws_region_name: $($cfg.region)
 "@
 }
@@ -219,7 +295,7 @@ function Get-ShortTermKey($cfg) {
     $ErrorActionPreference = 'Continue'
     # Mint a short-term Bedrock API key from the SSO profile (no static key on disk).
     $uv = Get-UvExe
-    $old = $env:AWS_PROFILE; $env:AWS_PROFILE = $cfg.profile
+    $old = $env:AWS_PROFILE; $env:AWS_PROFILE = $cfg.sdkProfile
     try {
         $code = "from aws_bedrock_token_generator import provide_token; print(provide_token(region='$($cfg.region)'))"
         $tok = & $uv run --quiet --no-project --with aws-bedrock-token-generator python -c $code
@@ -231,6 +307,7 @@ function Get-ShortTermKey($cfg) {
 function Start-Proxy($cfg) {
     Initialize-Home
     $port = [int]$cfg.port
+    $cfg.sdkProfile = Get-SdkProfile $cfg
     $hash = New-LiteLLMConfig $cfg (Get-MasterKey)
     $st = Get-State
     $healthy = Test-Health $port
@@ -247,7 +324,7 @@ function Start-Proxy($cfg) {
 
     $uv = Get-UvExe
     $saved = @{}
-    $envs = @{ AWS_PROFILE = $cfg.profile; AWS_REGION = $cfg.region; AWS_DEFAULT_REGION = $cfg.region; PYTHONIOENCODING = 'utf-8'; PYTHONUTF8 = '1' }
+    $envs = @{ AWS_PROFILE = $cfg.sdkProfile; AWS_REGION = $cfg.region; AWS_DEFAULT_REGION = $cfg.region; PYTHONIOENCODING = 'utf-8'; PYTHONUTF8 = '1' }
     $minted = $null
     if ($cfg.backend -eq 'openai') { $envs['AWS_BEARER_TOKEN_BEDROCK'] = Get-ShortTermKey $cfg; $minted = (Get-Date).ToString('o') }
     foreach ($k in $envs.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $envs[$k]) }
@@ -327,6 +404,7 @@ function Show-Status($cfg) {
     $st = Get-State
     Write-Host "Config      : $ConfigPath"
     Write-Host "Mode        : $($cfg.mode)   backend: $($cfg.backend)   profile: $($cfg.profile)   region: $($cfg.region)"
+    Write-Host "Auth        : $($cfg.authMethod)"
     Write-Host "Ergo model  : $($cfg.ergoModel)"
     if ($cfg.mode -eq 'hybrid') { Write-Host "Planner     : $($cfg.plannerProvider)  opus=$($cfg.opusModel) sonnet=$($cfg.sonnetModel)  main=$($cfg.mainModel)" }
     $aws = if (Test-AwsSession $cfg) { 'signed in' } else { 'NOT signed in (run: claude-ergo login)' }
@@ -375,6 +453,7 @@ while ($i -lt $rest.Count) {
         '--profile'    { $overrides.profile = [string]$rest[$i + 1]; $i += 2; continue }
         '--region'     { $overrides.region = [string]$rest[$i + 1]; $i += 2; continue }
         '--backend'    { $overrides.backend = [string]$rest[$i + 1]; $i += 2; continue }
+        '--auth'       { $overrides.authMethod = [string]$rest[$i + 1]; $i += 2; continue }
         '--port'       { $overrides.port = [int]$rest[$i + 1]; $i += 2; continue }
         '--keep-proxy' { $overrides.keepProxy = $true; $i += 1; continue }
         '--no-login'   { $script:NoLogin = $true; $i += 1; continue }
@@ -386,6 +465,7 @@ Initialize-Home
 $cfg = Get-Config
 foreach ($k in $overrides.Keys) { $cfg[$k] = $overrides[$k] }
 if ($cfg.mode -notin @('ergo', 'hybrid')) { Fail "Unknown mode '$($cfg.mode)'. Use ergo or hybrid." }
+$cfg.authMethod = Resolve-AuthMethod $cfg
 if ($cfg.backend -notin @('converse', 'openai')) { Fail "Unknown backend '$($cfg.backend)'. Use converse or openai." }
 
 switch ($action) {

@@ -1,6 +1,6 @@
 ---
 name: amazon-ergo
-description: Set up, authenticate, run and troubleshoot Claude Code on Amazon Ergo-1.0 (Amazon Bedrock) through the azergo launcher. Use when the user mentions Amazon Ergo, Ergo-1.0, global.amazon.ergo-1.0, running Claude Code on Bedrock with a non-Anthropic model, AWS IAM Identity Center / SSO auth for coding tools, the claude-ergo launcher, a LiteLLM proxy for Ergo, or a hybrid setup where Claude plans and Ergo runs subagents.
+description: Set up, authenticate, run and troubleshoot Claude Code on Amazon Ergo-1.0 (Amazon Bedrock) through the azergo launcher. Use when the user mentions Amazon Ergo, Ergo-1.0, global.amazon.ergo-1.0, running Claude Code on Bedrock with a non-Anthropic model, aws login or AWS IAM Identity Center / SSO auth for coding tools, the claude-ergo launcher, a LiteLLM proxy for Ergo, or a hybrid setup where Claude plans and Ergo runs subagents.
 ---
 
 # Amazon Ergo-1.0 for Claude Code (azergo)
@@ -11,7 +11,7 @@ OpenAI-compatible Chat/Responses, Converse and InvokeModel. azergo bridges them 
 does everything that would otherwise take two terminals.
 
 ```
-claude-ergo ──► aws sso login (only if expired)
+claude-ergo ──► aws login | aws sso login (only if expired)
             ──► LiteLLM proxy 127.0.0.1:4000 (background, reused, auto-stopped)
             ──► claude  (ANTHROPIC_BASE_URL=proxy, per-mode model env vars)
 ```
@@ -35,24 +35,34 @@ User state lives in `~/.azergo/` (`config.json`, generated `litellm.yaml`, `mast
 | `hybrid` (default) | `mainModel` (default `opusplan`: Sonnet) | Opus | **Ergo** | **Ergo** |
 
 Hybrid sets `ANTHROPIC_DEFAULT_OPUS_MODEL` / `ANTHROPIC_DEFAULT_SONNET_MODEL` to proxy aliases
-that route to Claude (on Bedrock with the same SSO profile, or Anthropic's API when
+that route to Claude (on Bedrock with the same AWS profile, or Anthropic's API when
 `plannerProvider` is `anthropic`). It also sets `CLAUDE_CODE_SUBAGENT_MODEL` and
 `ANTHROPIC_DEFAULT_HAIKU_MODEL` to Ergo. In hybrid mode, give large execution work to
 subagents (for example the bundled `ergo-executor` agent) so it runs on Ergo.
 
+## Sign-in methods (`authMethod`, auto-detected from the profile)
+
+- `login` (default): `aws login` with the user's normal AWS console sign-in. It needs no AWS
+  Organization or IAM Identity Center, so it suits personal and free-tier accounts, and it
+  needs AWS CLI 2.32+. LiteLLM gets the credentials through a helper profile
+  `<profile>-azergo-creds` whose `credential_process` runs `aws configure export-credentials`.
+- `sso`: IAM Identity Center (`aws sso login`). Needs an AWS Organization.
+- `profile`: any other profile the user refreshes themselves; the launcher only checks it.
+
 ## Auth backends
 
-- `converse` (default): LiteLLM signs Bedrock Converse calls with SigV4 using the SSO
-  profile (`aws_profile_name`). Credentials refresh from the SSO cache automatically.
+- `converse` (default): LiteLLM signs Bedrock Converse calls with SigV4 using the AWS
+  profile (`aws_profile_name`). Credentials refresh automatically.
 - `openai`: the documented OpenAI-compatible path (`/openai/v1`). The launcher mints a
-  **short-term** Bedrock API key from the SSO profile (`aws-bedrock-token-generator`) and
+  **short-term** Bedrock API key from the profile (`aws-bedrock-token-generator`) and
   restarts the proxy when the key is older than 50 minutes. No long-term key is stored.
 
 ## Doing things for the user
 
 - First-time setup: run `${CLAUDE_PLUGIN_ROOT}/scripts/azergo-setup.ps1` on Windows or
-  `azergo-setup.sh` on macOS/Linux. The setup script prompts for the SSO start URL, the
-  Identity Center region, the account ID and the role. It needs a browser sign-in, so ask
+  `azergo-setup.sh` on macOS/Linux. It uses `aws login` by default. With `-AuthMethod sso`
+  (`--auth sso`) it prompts for the SSO start URL, the Identity Center region, the account ID
+  and the role. It needs a browser sign-in, so ask
   the user to run it in their own terminal when you can't answer its prompts. Pass every
   value as a flag to run it non-interactively.
 - Status, start, stop and logs: `claude-ergo status|start|stop|logs`. End-to-end test:
@@ -69,6 +79,8 @@ subagents (for example the bundled `ergo-executor` agent) so it runs on Ergo.
 | Symptom | Fix |
 |---|---|
 | `Token has expired` / `UnrecognizedClientException` | `claude-ergo login` |
+| `Invalid choice ... login` from the AWS CLI | AWS CLI is older than 2.32; update it |
+| 403 for an IAM user after `aws login` | attach `iam/ergo-permission-set-policy.json` to that IAM user or role |
 | 400 `in-region isn't supported` | use `global.` / `us.` profile (`ergoModel` in config) |
 | 400 `model identifier is invalid` | unsupported Region or no model access; try `--region us-west-2` |
 | 403 `AccessDeniedException` | permission set is missing the policy in `iam/ergo-permission-set-policy.json` |

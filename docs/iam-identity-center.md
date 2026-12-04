@@ -1,5 +1,8 @@
 # IAM Identity Center setup (admin, one time)
 
+> **Optional.** IAM Identity Center needs an AWS Organization. On a personal or free-tier account,
+> use the default [`aws login`](aws-login.md) path instead: it needs none of this.
+
 azergo signs in with **AWS IAM Identity Center** (formerly AWS SSO) instead of a long-term
 Bedrock API key. Users get short-lived, auto-refreshing credentials, and nothing secret is
 stored in the repo or in shell profiles.
