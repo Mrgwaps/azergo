@@ -1,0 +1,13 @@
+{
+  "name": "azergo",
+  "version": "1.0.0",
+  "description": "Run Claude Code on Amazon Ergo-1.0 (Amazon Bedrock) with IAM Identity Center / AWS SSO auth, a single background launcher, and a hybrid Claude-plans / Ergo-executes mode.",
+  "author": {
+    "name": "mrgwaps",
+    "url": "https://github.com/Mrgwaps"
+  },
+  "homepage": "https://github.com/Mrgwaps/azergo",
+  "repository": "https://github.com/Mrgwaps/azergo",
+  "license": "MIT",
+  "keywords": ["amazon", "bedrock", "ergo", "aws-sso", "iam-identity-center", "litellm", "hybrid", "subagents"]
+}

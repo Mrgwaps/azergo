@@ -1,0 +1,20 @@
+{
+  "name": "azergo",
+  "owner": {
+    "name": "mrgwaps",
+    "url": "https://github.com/Mrgwaps"
+  },
+  "metadata": {
+    "description": "Amazon Ergo-1.0 for Claude Code: SSO auth, one-command launcher, hybrid planning/execution."
+  },
+  "plugins": [
+    {
+      "name": "azergo",
+      "source": "./",
+      "description": "Run Claude Code on Amazon Ergo-1.0 via Amazon Bedrock with IAM Identity Center auth and a hybrid Claude + Ergo mode.",
+      "version": "1.0.0",
+      "author": { "name": "mrgwaps" },
+      "category": "development"
+    }
+  ]
+}

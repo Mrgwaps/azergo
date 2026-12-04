@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# claude-ergo - one-command launcher for Claude Code on Amazon Ergo-1.0 (Amazon Bedrock), macOS/Linux.
+#
+# Starts (or reuses) a LiteLLM proxy in the background, authenticated with your AWS
+# IAM Identity Center (SSO) profile, then launches Claude Code pointed at it. The proxy
+# stops by itself when the last claude-ergo session exits.
+#
+#   claude-ergo [run] [--mode ergo|hybrid] [--profile P] [--region R] [--backend converse|openai]
+#               [--port N] [--keep-proxy] [--no-login] [--] [claude args...]
+#   claude-ergo start|stop|restart|status|login|logs|doctor|config
+set -euo pipefail
+
+AZ_HOME="${HOME}/.azergo"
+CONFIG="${AZ_HOME}/config.json"
+KEY_FILE="${AZ_HOME}/master_key"
+YAML="${AZ_HOME}/litellm.yaml"
+STATE="${AZ_HOME}/proxy.env"
+SESSIONS="${AZ_HOME}/sessions"
+LOGS="${AZ_HOME}/logs"
+umask 077
+mkdir -p "$AZ_HOME" "$SESSIONS" "$LOGS"
+
+say()  { printf '\033[36m[azergo]\033[0m %s\n' "$*" >&2; }
+ok()   { printf '\033[32m[azergo]\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[31m[azergo]\033[0m %s\n' "$*" >&2; exit 1; }
+
+# Read a key from config.json (python3 is used only for JSON parsing).
+cfg_get() {
+  local key="$1" def="$2"
+  if [[ -f "$CONFIG" ]] && command -v python3 >/dev/null; then
+    python3 - "$CONFIG" "$key" "$def" <<'PY'
+import json, sys
+try:
+    v = json.load(open(sys.argv[1])).get(sys.argv[2])
+except Exception:
+    v = None
+print(sys.argv[3] if v is None or v == "" else (str(v).lower() if isinstance(v, bool) else v))
+PY
+  else
+    echo "$def"
+  fi
+}
+
+PROFILE="${AZERGO_PROFILE:-$(cfg_get profile azergo)}"
+REGION="${AZERGO_REGION:-$(cfg_get region us-west-2)}"
+MODE="${AZERGO_MODE:-$(cfg_get mode hybrid)}"
+BACKEND="${AZERGO_BACKEND:-$(cfg_get backend converse)}"
+PORT="${AZERGO_PORT:-$(cfg_get port 4000)}"
+ERGO="$(cfg_get ergoModel global.amazon.ergo-1.0)"
+EFFORT="$(cfg_get reasoningEffort medium)"
+PLANNER="$(cfg_get plannerProvider bedrock)"
+OPUS_NAME="$(cfg_get opusName claude-opus-5-5)"
+SONNET_NAME="$(cfg_get sonnetName claude-sonnet-5-5)"
+OPUS_ID="$(cfg_get opusModel '')"
+SONNET_ID="$(cfg_get sonnetModel '')"
+MAIN_MODEL="$(cfg_get mainModel opusplan)"
+KEEP_PROXY="$(cfg_get keepProxy false)"
+HEALTH_TIMEOUT="$(cfg_get healthTimeout 300)"
+
+ACTION=run
+case "${1:-}" in run|start|stop|restart|status|login|logs|doctor|config) ACTION="$1"; shift;; esac
+CLAUDE_ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --) shift; CLAUDE_ARGS+=("$@"); break;;
+    --mode) MODE="$2"; shift 2;;
+    --profile) PROFILE="$2"; shift 2;;
+    --region) REGION="$2"; shift 2;;
+    --backend) BACKEND="$2"; shift 2;;
+    --port) PORT="$2"; shift 2;;
+    --keep-proxy) KEEP_PROXY=true; shift;;
+    --no-login) NO_LOGIN=1; shift;;
+    *) CLAUDE_ARGS+=("$1"); shift;;
+  esac
+done
+[[ "$MODE" == ergo || "$MODE" == hybrid ]] || die "Unknown mode '$MODE' (ergo|hybrid)"
+[[ "$BACKEND" == converse || "$BACKEND" == openai ]] || die "Unknown backend '$BACKEND' (converse|openai)"
+
+need() { command -v "$1" >/dev/null || die "$1 not found. $2"; }
+
+aws_ok() { aws sts get-caller-identity --profile "$PROFILE" >/dev/null 2>&1; }
+NO_LOGIN="${NO_LOGIN:-${AZERGO_NO_LOGIN:-}}"
+login() {
+  if [[ -n "$NO_LOGIN" && "${1:-}" != force ]]; then return; fi
+  need aws "Install AWS CLI v2: https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"
+  if [[ "${1:-}" != force ]] && aws_ok; then return; fi
+  say "Signing in to IAM Identity Center for profile '$PROFILE' (browser will open)..."
+  aws sso login --profile "$PROFILE" || true
+  aws_ok || die "AWS sign-in failed for profile '$PROFILE'. Run azergo-setup first."
+  ok "AWS session OK."
+}
+
+master_key() {
+  if [[ ! -s "$KEY_FILE" ]]; then
+    printf 'sk-azergo-%s' "$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')" > "$KEY_FILE"
+    chmod 600 "$KEY_FILE"
+  fi
+  cat "$KEY_FILE"
+}
+
+ergo_entry() {
+  if [[ "$BACKEND" == openai ]]; then cat <<EOF
+  - model_name: ${ERGO}
+    litellm_params:
+      model: openai/${ERGO}
+      api_base: https://bedrock-runtime.${REGION}.amazonaws.com/openai/v1
+      api_key: os.environ/AWS_BEARER_TOKEN_BEDROCK
+      extra_body:
+        reasoning:
+          effort: ${EFFORT}
+EOF
+  else cat <<EOF
+  - model_name: ${ERGO}
+    litellm_params:
+      model: bedrock/converse/${ERGO}
+      aws_profile_name: ${PROFILE}
+      aws_region_name: ${REGION}
+EOF
+  fi
+}
+
+planner_entry() {
+  local name="$1" id="$2"
+  if [[ "$PLANNER" == anthropic ]]; then cat <<EOF
+  - model_name: ${name}
+    litellm_params:
+      model: anthropic/${name}
+      api_key: os.environ/ANTHROPIC_API_KEY
+EOF
+  else
+    [[ -n "$id" ]] || die "Hybrid mode needs a Bedrock inference profile ID for '$name'. Run azergo-setup or edit $CONFIG."
+    cat <<EOF
+  - model_name: ${name}
+    litellm_params:
+      model: bedrock/${id}
+      aws_profile_name: ${PROFILE}
+      aws_region_name: ${REGION}
+EOF
+  fi
+}
+
+write_yaml() {
+  {
+    echo "# Generated by claude-ergo. Edit ~/.azergo/config.json instead of this file."
+    echo "model_list:"
+    ergo_entry
+    if [[ "$MODE" == hybrid ]]; then planner_entry "$OPUS_NAME" "$OPUS_ID"; planner_entry "$SONNET_NAME" "$SONNET_ID"; fi
+    echo "litellm_settings:"
+    echo "  drop_params: true"
+    echo "general_settings:"
+    echo "  master_key: $(master_key)"
+  } > "$YAML"
+  chmod 600 "$YAML"
+  { cat "$YAML"; echo "|$PROFILE|$BACKEND"; } | (shasum -a 256 2>/dev/null || sha256sum) | cut -d' ' -f1
+}
+
+healthy() { curl -fsS -m 2 "http://127.0.0.1:${PORT}/health/liveliness" >/dev/null 2>&1; }
+alive() { [[ -n "${1:-}" ]] && kill -0 "$1" 2>/dev/null; }
+state_get() { [[ -f "$STATE" ]] && grep "^$1=" "$STATE" | cut -d= -f2- || true; }
+
+stop_proxy() {
+  local pid; pid="$(state_get pid)"
+  if alive "$pid"; then
+    kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+    [[ "${1:-}" == quiet ]] || say "Proxy stopped (pid $pid)."
+  elif [[ "${1:-}" != quiet ]]; then say "No managed proxy running."; fi
+  rm -f "$STATE"
+}
+
+mint_key() {
+  need uv "Install uv: curl -LsSf https://astral.sh/uv/install.sh | sh"
+  AWS_PROFILE="$PROFILE" uv run --quiet --no-project --with aws-bedrock-token-generator python -c \
+    "from aws_bedrock_token_generator import provide_token; print(provide_token(region='${REGION}'))" | tail -n1
+}
+
+start_proxy() {
+  need uv "Install uv: curl -LsSf https://astral.sh/uv/install.sh | sh"
+  need curl ""
+  local hash; hash="$(write_yaml)"
+  if healthy; then
+    local stale=false minted; minted="$(state_get minted)"
+    if [[ "$BACKEND" == openai && -n "$minted" ]] && (( $(date +%s) - minted > 3000 )); then stale=true; fi
+    if [[ "$(state_get hash)" == "$hash" && "$stale" == false ]]; then say "Reusing proxy on 127.0.0.1:$PORT."; return; fi
+    if alive "$(state_get pid)"; then say "Proxy config changed; restarting..."; stop_proxy quiet; sleep 1
+    else die "Port $PORT is in use by a process claude-ergo does not manage. Use --port."; fi
+  fi
+  local minted=""
+  local -a extra_env=()
+  if [[ "$BACKEND" == openai ]]; then extra_env=("AWS_BEARER_TOKEN_BEDROCK=$(mint_key)"); minted="$(date +%s)"; fi
+  say "Starting LiteLLM proxy in the background on 127.0.0.1:$PORT (first run downloads LiteLLM)..."
+  local launcher=(nohup)
+  command -v setsid >/dev/null && launcher=(setsid nohup)
+  env AWS_PROFILE="$PROFILE" AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION" PYTHONIOENCODING=utf-8 PYTHONUTF8=1 ${extra_env[@]+"${extra_env[@]}"} \
+    "${launcher[@]}" uv tool run --from 'litellm[proxy]' litellm --config "$YAML" --host 127.0.0.1 --port "$PORT" \
+    >"$LOGS/proxy.out.log" 2>"$LOGS/proxy.err.log" </dev/null &
+  local pid=$!
+  printf 'pid=%s\nport=%s\nhash=%s\nmode=%s\nbackend=%s\nminted=%s\n' "$pid" "$PORT" "$hash" "$MODE" "$BACKEND" "$minted" > "$STATE"
+  local end=$(( $(date +%s) + HEALTH_TIMEOUT ))
+  while (( $(date +%s) < end )); do
+    if healthy; then ok "Proxy ready (pid $pid)."; return; fi
+    alive "$pid" || break
+    sleep 0.75
+  done
+  say "Proxy failed to start. Last log lines:"; tail -n 25 "$LOGS/proxy.err.log" >&2 || true
+  stop_proxy quiet; exit 1
+}
+
+unregister() {
+  rm -f "$SESSIONS/$$"
+  local n=0 f
+  for f in "$SESSIONS"/*; do
+    [[ -e "$f" ]] || continue
+    if alive "$(basename "$f")"; then n=$((n+1)); else rm -f "$f"; fi
+  done
+  if (( n == 0 )) && [[ "$KEEP_PROXY" != true ]]; then stop_proxy quiet; say "Last session closed; proxy stopped."; fi
+}
+
+set_claude_env() {
+  export ANTHROPIC_BASE_URL="http://127.0.0.1:${PORT}"
+  export ANTHROPIC_AUTH_TOKEN="$(master_key)"
+  unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX ANTHROPIC_API_KEY AWS_BEARER_TOKEN_BEDROCK
+  export CLAUDE_CODE_SUBAGENT_MODEL="$ERGO" ANTHROPIC_DEFAULT_HAIKU_MODEL="$ERGO"
+  if [[ "$MODE" == hybrid ]]; then
+    export ANTHROPIC_DEFAULT_OPUS_MODEL="$OPUS_NAME" ANTHROPIC_DEFAULT_SONNET_MODEL="$SONNET_NAME" ANTHROPIC_MODEL="$MAIN_MODEL"
+    unset CLAUDE_CODE_MAX_CONTEXT_TOKENS
+  else
+    export ANTHROPIC_MODEL="$ERGO" ANTHROPIC_DEFAULT_OPUS_MODEL="$ERGO" ANTHROPIC_DEFAULT_SONNET_MODEL="$ERGO"
+    export CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048568
+  fi
+  export AZERGO_ACTIVE="$MODE"
+}
+
+doctor() {
+  login; start_proxy
+  local models=("$ERGO"); [[ "$MODE" == hybrid ]] && models+=("$OPUS_NAME")
+  for m in "${models[@]}"; do
+    say "Testing $m ..."
+    curl -sS -m 180 "http://127.0.0.1:${PORT}/v1/messages" -H "x-api-key: $(master_key)" \
+      -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json' \
+      -d "{\"model\":\"$m\",\"max_tokens\":8192,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with exactly: OK\"}]}"
+    echo
+  done
+}
+
+case "$ACTION" in
+  login)   login force;;
+  start)   login; start_proxy;;
+  stop)    stop_proxy;;
+  restart) stop_proxy quiet; login; start_proxy;;
+  status)
+    echo "Mode: $MODE  backend: $BACKEND  profile: $PROFILE  region: $REGION  ergo: $ERGO"
+    if aws_ok; then echo "AWS session: signed in"; else echo "AWS session: NOT signed in (claude-ergo login)"; fi
+    if healthy; then echo "Proxy: running pid $(state_get pid) on 127.0.0.1:$PORT"; else echo "Proxy: stopped"; fi;;
+  logs)    tail -n 60 "$LOGS/proxy.err.log" 2>/dev/null; tail -n 20 "$LOGS/proxy.out.log" 2>/dev/null;;
+  doctor)  doctor;;
+  config)  cat "$CONFIG" 2>/dev/null || echo "{}";;
+  run)
+    need claude "Install Claude Code: curl -fsSL https://claude.ai/install.sh | bash"
+    login; start_proxy
+    echo "$(date)" > "$SESSIONS/$$"
+    trap unregister EXIT
+    set_claude_env
+    if [[ "$MODE" == hybrid ]]; then ok "Launching Claude Code (hybrid: $MAIN_MODEL plans, $ERGO runs subagents)"
+    else ok "Launching Claude Code (all requests -> $ERGO)"; fi
+    claude "${CLAUDE_ARGS[@]+"${CLAUDE_ARGS[@]}"}";;
+esac
