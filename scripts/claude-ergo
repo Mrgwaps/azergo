@@ -6,7 +6,7 @@
 # stops by itself when the last claude-ergo session exits.
 #
 #   claude-ergo [run] [--mode ergo|hybrid] [--profile P] [--region R] [--backend converse|openai]
-#               [--auth auto|login|sso|profile] [--port N] [--keep-proxy] [--no-login] [--] [claude args...]
+#               [--auth auto|login|sso|profile|apikey] [--api-key-file PATH] [--port N] [--keep-proxy] [--no-login] [--] [claude args...]
 #   claude-ergo start|stop|restart|status|login|logs|doctor|config
 set -euo pipefail
 
@@ -43,6 +43,8 @@ PY
 
 PROFILE="${AZERGO_PROFILE:-$(cfg_get profile azergo)}"
 AUTH="${AZERGO_AUTH:-$(cfg_get authMethod auto)}"
+API_KEY_FILE="$(cfg_get apiKeyFile '')"
+ENV_API_KEY="${AWS_BEARER_TOKEN_BEDROCK:-}"   # captured before it is removed from Claude Code's environment
 REGION="${AZERGO_REGION:-$(cfg_get region us-west-2)}"
 MODE="${AZERGO_MODE:-$(cfg_get mode hybrid)}"
 BACKEND="${AZERGO_BACKEND:-$(cfg_get backend converse)}"
@@ -69,6 +71,7 @@ while [[ $# -gt 0 ]]; do
     --region) REGION="$2"; shift 2;;
     --backend) BACKEND="$2"; shift 2;;
     --auth) AUTH="$2"; shift 2;;
+    --api-key-file) API_KEY_FILE="$2"; AUTH=apikey; shift 2;;
     --port) PORT="$2"; shift 2;;
     --keep-proxy) KEEP_PROXY=true; shift;;
     --no-login) NO_LOGIN=1; shift;;
@@ -89,13 +92,25 @@ profile_keys() {
     inside && /=/ { k = $0; sub(/[[:space:]]*=.*/, "", k); gsub(/^[[:space:]]+/, "", k);
                     v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v); print k "=" v }' "$AWS_CFG"
 }
+if [[ "$AUTH" == auto && -n "$API_KEY_FILE" ]]; then AUTH=apikey; fi
 if [[ "$AUTH" == auto ]]; then
   keys="$(profile_keys "$PROFILE")"
   if grep -q '^login_session=' <<<"$keys"; then AUTH=login
   elif grep -qE '^sso_(session|start_url)=' <<<"$keys"; then AUTH=sso
   else AUTH=profile; fi
 fi
-[[ "$AUTH" =~ ^(login|sso|profile)$ ]] || die "Unknown auth method '$AUTH' (auto|login|sso|profile)"
+[[ "$AUTH" =~ ^(login|sso|profile|apikey)$ ]] || die "Unknown auth method '$AUTH' (auto|login|sso|profile|apikey)"
+
+# Bedrock API key for --auth apikey: AWS_BEARER_TOKEN_BEDROCK, or the first ABSK... /
+# bedrock-api-key-... token in apiKeyFile. Read at proxy start, handed only to the proxy.
+api_key() {
+  if [[ -n "$ENV_API_KEY" ]]; then printf '%s' "$ENV_API_KEY"; return; fi
+  [[ -n "$API_KEY_FILE" ]] || die "--auth apikey needs AWS_BEARER_TOKEN_BEDROCK or apiKeyFile in $CONFIG."
+  [[ -f "$API_KEY_FILE" ]] || die "Bedrock API key file not found: $API_KEY_FILE"
+  local k; k="$(grep -oE 'ABSK[A-Za-z0-9+/=]{20,}|bedrock-api-key-[A-Za-z0-9+/=%._-]{20,}' "$API_KEY_FILE" | head -n1 || true)"
+  [[ -n "$k" ]] || die "No Bedrock API key (ABSK... or bedrock-api-key-...) found in $API_KEY_FILE"
+  printf '%s' "$k"
+}
 
 # Replace (or append) one [section] in the AWS config file.
 set_section() {
@@ -113,6 +128,7 @@ set_section() {
 # profile whose credential_process asks the AWS CLI for them, so boto3 refreshes them whatever
 # its version and the CLI keeps renewing them from its refresh token.
 sdk_profile() {
+  if [[ "$AUTH" == apikey ]]; then echo ""; return; fi
   if [[ "$AUTH" != login ]]; then echo "$PROFILE"; return; fi
   local name="${PROFILE}-azergo-creds" cp
   cp="\"$(command -v aws)\" configure export-credentials --profile ${PROFILE} --format process"
@@ -126,6 +142,7 @@ sdk_profile() {
 aws_ok() { aws sts get-caller-identity --profile "$PROFILE" >/dev/null 2>&1; }
 NO_LOGIN="${NO_LOGIN:-${AZERGO_NO_LOGIN:-}}"
 login() {
+  if [[ "$AUTH" == apikey ]]; then api_key >/dev/null; return; fi   # nothing to sign in to
   if [[ -n "$NO_LOGIN" && "${1:-}" != force ]]; then return; fi
   need aws "Install AWS CLI v2: https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"
   if [[ "${1:-}" != force ]] && aws_ok; then return; fi
@@ -149,7 +166,7 @@ master_key() {
 }
 
 ergo_entry() {
-  if [[ "$BACKEND" == openai ]]; then cat <<EOF
+  if [[ "$BACKEND" == openai || "$AUTH" == apikey ]]; then cat <<EOF
   - model_name: ${ERGO}
     litellm_params:
       model: openai/${ERGO}
@@ -179,6 +196,14 @@ planner_entry() {
 EOF
   else
     [[ -n "$id" ]] || die "Hybrid mode needs a Bedrock inference profile ID for '$name'. Run azergo-setup or edit $CONFIG."
+    if [[ "$AUTH" == apikey ]]; then cat <<EOF
+  - model_name: ${name}
+    litellm_params:
+      model: bedrock/${id}
+      api_key: os.environ/AWS_BEARER_TOKEN_BEDROCK
+      aws_region_name: ${REGION}
+EOF
+    return; fi
     cat <<EOF
   - model_name: ${name}
     litellm_params:
@@ -201,7 +226,7 @@ write_yaml() {
     echo "  master_key: $(master_key)"
   } > "$YAML"
   chmod 600 "$YAML"
-  { cat "$YAML"; echo "|$PROFILE|$BACKEND"; } | (shasum -a 256 2>/dev/null || sha256sum) | cut -d' ' -f1
+  { cat "$YAML"; echo "|$PROFILE|$BACKEND|$AUTH|${KEY_PRINT:-}"; } | (shasum -a 256 2>/dev/null || sha256sum) | cut -d' ' -f1
 }
 
 healthy() { curl -fsS -m 2 "http://127.0.0.1:${PORT}/health/liveliness" >/dev/null 2>&1; }
@@ -227,23 +252,31 @@ start_proxy() {
   need uv "Install uv: curl -LsSf https://astral.sh/uv/install.sh | sh"
   need curl ""
   SDK_PROFILE="$(sdk_profile)"
+  local bearer=""
+  if [[ "$AUTH" == apikey ]]; then bearer="$(api_key)"; fi
+  # Fingerprint only, so a changed key restarts the proxy; the key itself is never written.
+  KEY_PRINT=""
+  if [[ -n "$bearer" ]]; then KEY_PRINT="$(printf '%s' "$bearer" | (shasum -a 256 2>/dev/null || sha256sum) | cut -c1-16)"; fi
   local hash; hash="$(write_yaml)"
   if healthy; then
     local stale=false minted; minted="$(state_get minted)"
-    if [[ "$BACKEND" == openai && -n "$minted" ]] && (( $(date +%s) - minted > 3000 )); then stale=true; fi
+    if [[ "$BACKEND" == openai && "$AUTH" != apikey && -n "$minted" ]] && (( $(date +%s) - minted > 3000 )); then stale=true; fi
     if [[ "$(state_get hash)" == "$hash" && "$stale" == false ]]; then say "Reusing proxy on 127.0.0.1:$PORT."; return; fi
     if alive "$(state_get pid)"; then say "Proxy config changed; restarting..."; stop_proxy quiet; sleep 1
     else die "Port $PORT is in use by a process claude-ergo does not manage. Use --port."; fi
   fi
   local minted=""
-  local -a extra_env=()
-  if [[ "$BACKEND" == openai ]]; then extra_env=("AWS_BEARER_TOKEN_BEDROCK=$(mint_key)"); minted="$(date +%s)"; fi
+  if [[ -z "$bearer" && "$BACKEND" == openai ]]; then bearer="$(mint_key)"; minted="$(date +%s)"; fi
   say "Starting LiteLLM proxy in the background on 127.0.0.1:$PORT (first run downloads LiteLLM)..."
   local launcher=(nohup)
   command -v setsid >/dev/null && launcher=(setsid nohup)
-  env AWS_PROFILE="$SDK_PROFILE" AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION" PYTHONIOENCODING=utf-8 PYTHONUTF8=1 ${extra_env[@]+"${extra_env[@]}"} \
-    "${launcher[@]}" uv tool run --from 'litellm[proxy]' litellm --config "$YAML" --host 127.0.0.1 --port "$PORT" \
-    >"$LOGS/proxy.out.log" 2>"$LOGS/proxy.err.log" </dev/null &
+  # Secrets go through the environment of a subshell, never on a command line (ps would show them).
+  (
+    export AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION" PYTHONIOENCODING=utf-8 PYTHONUTF8=1
+    if [[ -n "$SDK_PROFILE" ]]; then export AWS_PROFILE="$SDK_PROFILE"; else unset AWS_PROFILE; fi
+    if [[ -n "$bearer" ]]; then export AWS_BEARER_TOKEN_BEDROCK="$bearer"; else unset AWS_BEARER_TOKEN_BEDROCK; fi
+    exec "${launcher[@]}" uv tool run --from 'litellm[proxy]' litellm --config "$YAML" --host 127.0.0.1 --port "$PORT"
+  ) >"$LOGS/proxy.out.log" 2>"$LOGS/proxy.err.log" </dev/null &
   local pid=$!
   printf 'pid=%s\nport=%s\nhash=%s\nmode=%s\nbackend=%s\nminted=%s\n' "$pid" "$PORT" "$hash" "$MODE" "$BACKEND" "$minted" > "$STATE"
   local end=$(( $(date +%s) + HEALTH_TIMEOUT ))
@@ -300,7 +333,10 @@ case "$ACTION" in
   restart) stop_proxy quiet; login; start_proxy;;
   status)
     echo "Mode: $MODE  backend: $BACKEND  auth: $AUTH  profile: $PROFILE  region: $REGION  ergo: $ERGO"
-    if aws_ok; then echo "AWS session: signed in"; else echo "AWS session: NOT signed in (claude-ergo login)"; fi
+    if [[ "$AUTH" == apikey ]]; then
+      if [[ -n "$ENV_API_KEY" ]]; then echo "API key: found (AWS_BEARER_TOKEN_BEDROCK)"
+      elif [[ -f "$API_KEY_FILE" ]]; then echo "API key: found ($API_KEY_FILE)"; else echo "API key: NOT FOUND (${API_KEY_FILE:-no apiKeyFile})"; fi
+    elif aws_ok; then echo "AWS session: signed in"; else echo "AWS session: NOT signed in (claude-ergo login)"; fi
     if healthy; then echo "Proxy: running pid $(state_get pid) on 127.0.0.1:$PORT"; else echo "Proxy: stopped"; fi;;
   logs)    tail -n 60 "$LOGS/proxy.err.log" 2>/dev/null; tail -n 20 "$LOGS/proxy.out.log" 2>/dev/null;;
   doctor)  doctor;;

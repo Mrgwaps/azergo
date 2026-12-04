@@ -8,6 +8,10 @@
   .\azergo-setup.ps1
 
 .EXAMPLE
+  # Amazon Bedrock API key kept in a file (read each time the proxy starts, never copied)
+  .\azergo-setup.ps1 -AuthMethod apikey -ApiKeyFile \\server\share\bedrock_key.txt -Mode ergo
+
+.EXAMPLE
   # IAM Identity Center instead (prompts for anything missing)
   .\azergo-setup.ps1 -AuthMethod sso
 
@@ -23,7 +27,8 @@
 [CmdletBinding()]
 param(
     [Alias('Profile')][string]$AwsProfile = 'azergo',
-    [ValidateSet('login', 'sso', 'profile')][string]$AuthMethod = 'login',
+    [ValidateSet('login', 'sso', 'profile', 'apikey')][string]$AuthMethod = 'login',
+    [string]$ApiKeyFile,
     [string]$SsoStartUrl,
     [string]$SsoRegion,
     [string]$AccountId,
@@ -107,7 +112,8 @@ function Get-ProfileSettings([string]$name) {
     return $h
 }
 
-if ($UseExistingProfile -and -not $PSBoundParameters.ContainsKey('AuthMethod')) {
+if ($ApiKeyFile -and -not $PSBoundParameters.ContainsKey('AuthMethod')) { $AuthMethod = 'apikey' }
+if ($UseExistingProfile -and -not $PSBoundParameters.ContainsKey('AuthMethod') -and $AuthMethod -ne 'apikey') {
     # Detect how the existing profile signs in.
     $s = Get-ProfileSettings $AwsProfile
     $AuthMethod = if ($s.ContainsKey('login_session')) { 'login' } elseif ($s.ContainsKey('sso_session') -or $s.ContainsKey('sso_start_url')) { 'sso' } else { 'profile' }
@@ -147,7 +153,28 @@ if ($AuthMethod -eq 'login') {
 }
 
 # ---- 3. sign in + checks ----
-if (-not $SkipLogin) {
+if ($AuthMethod -eq 'apikey') {
+    if (-not $ApiKeyFile) { $ApiKeyFile = Ask 'Path to the text file holding your Bedrock API key' $ApiKeyFile }
+    if (-not (Test-Path -LiteralPath $ApiKeyFile)) { throw "API key file not found: $ApiKeyFile" }
+    $m = [regex]::Match((Get-Content -LiteralPath $ApiKeyFile -Raw), '(ABSK[A-Za-z0-9+/=]{20,}|bedrock-api-key-[A-Za-z0-9+/=%._-]{20,})')
+    if (-not $m.Success) { throw "No Bedrock API key (ABSK... or bedrock-api-key-...) found in $ApiKeyFile" }
+    Say 'Found a Bedrock API key in the file (it stays there; azergo reads it each time the proxy starts).' 'Green'
+    if (-not $SkipLogin) {
+        $body = @{ model = 'global.amazon.ergo-1.0'; max_completion_tokens = 8192; messages = @(@{ role = 'user'; content = 'Reply with exactly: OK' }) } | ConvertTo-Json -Depth 5
+        try {
+            $r = Invoke-RestMethod -Method Post -Uri "https://bedrock-runtime.$Region.amazonaws.com/openai/v1/chat/completions" -Headers @{ Authorization = "Bearer $($m.Value)" } -Body $body -ContentType 'application/json' -TimeoutSec 180
+            Say "Amazon Ergo-1.0 answered: $($r.choices[0].message.content)" 'Green'
+        } catch {
+            $detail = if ($_.ErrorDetails) { $_.ErrorDetails.Message } else { $_.Exception.Message }
+            Say "Test call to Ergo failed: $detail" 'Yellow'
+            if ($detail -match 'not authorized') { Say 'The IAM user behind this key needs Bedrock permissions: attach iam/ergo-permission-set-policy.json (or AmazonBedrockLimitedAccess) to it.' 'Yellow' }
+        }
+    }
+    if ($Mode -eq 'hybrid' -and $PlannerProvider -eq 'bedrock' -and (-not $OpusModel -or -not $SonnetModel)) {
+        Say 'Hybrid mode with an API key cannot list models; pass -OpusModel and -SonnetModel (Bedrock inference profile IDs), or use -Mode ergo.' 'Yellow'
+    }
+}
+if (-not $SkipLogin -and $AuthMethod -ne 'apikey') {
     & $aws sts get-caller-identity --profile $AwsProfile 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) {
         switch ($AuthMethod) {
@@ -189,6 +216,7 @@ $cfg = [ordered]@{}
 if (Test-Path $ConfigPath) { (Get-Content $ConfigPath -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $cfg[$_.Name] = $_.Value } }
 $cfg.profile = $AwsProfile
 $cfg.authMethod = $AuthMethod
+if ($AuthMethod -eq 'apikey') { $cfg.apiKeyFile = $ApiKeyFile } elseif ($cfg.Contains('apiKeyFile')) { $cfg.Remove('apiKeyFile') }
 # Explicit flags win; otherwise keep what an earlier setup saved, else use the default.
 $opts = [ordered]@{ region = 'Region'; mode = 'Mode'; backend = 'Backend'; plannerProvider = 'PlannerProvider'; mainModel = 'MainModel'; port = 'Port' }
 foreach ($k in $opts.Keys) {
@@ -213,7 +241,8 @@ if (-not $NoPath) {
         Say "Added $BinDir to your user PATH (open a new terminal to pick it up)." 'Green'
     }
 }
-Say 'Done. Start Claude Code on Ergo with:  claude-ergo            (hybrid by default)' 'Green'
-Say '                                     claude-ergo --mode ergo  (everything on Ergo)' 'Green'
+$other = if ($cfg.mode -eq 'hybrid') { 'ergo' } else { 'hybrid' }
+Say "Done. Start Claude Code on Ergo with:  claude-ergo                ($($cfg.mode) mode, $AuthMethod auth)" 'Green'
+Say "                                     claude-ergo --mode $other  (one run in $other mode)" 'Green'
 Say 'Smoke test:                          claude-ergo doctor' 'Green'
 

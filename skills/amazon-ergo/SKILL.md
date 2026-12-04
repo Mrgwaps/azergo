@@ -48,6 +48,10 @@ subagents (for example the bundled `ergo-executor` agent) so it runs on Ergo.
   `<profile>-azergo-creds` whose `credential_process` runs `aws configure export-credentials`.
 - `sso`: IAM Identity Center (`aws sso login`). Needs an AWS Organization.
 - `profile`: any other profile the user refreshes themselves; the launcher only checks it.
+- `apikey`: an Amazon Bedrock API key. It comes from `AWS_BEARER_TOKEN_BEDROCK` or from `apiKeyFile` (the first
+  `ABSK...`/`bedrock-api-key-...` token in the file), is read at proxy start, and is never copied or given to Claude
+  Code. Ergo uses the OpenAI-compatible endpoint. An API key cannot list models, so hybrid needs explicit model IDs.
+  A 401 `not authorized ... bedrock:InvokeModel` means the IAM user behind the key lacks a Bedrock policy.
 
 ## Auth backends
 

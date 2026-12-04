@@ -51,6 +51,7 @@ there and the CLI writes `login_session` into the profile.
 | `login` | personal or free-tier accounts; you already sign in to the console | default |
 | `sso` | organizations that use IAM Identity Center ([guide](iam-identity-center.md)) | `-AuthMethod sso` / `--auth sso` |
 | `profile` | any other profile you refresh yourself (for example `credential_process` or SAML tools) | `-AuthMethod profile` / `--auth profile` |
+| `apikey` | an Amazon Bedrock API key kept in a file (or `AWS_BEARER_TOKEN_BEDROCK`) | `-AuthMethod apikey -ApiKeyFile PATH` / `--api-key-file PATH` |
 
 `claude-ergo` detects the method from the profile (`authMethod: auto`). You can force one for a
 single run with `claude-ergo --auth login`.

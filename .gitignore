@@ -15,3 +15,5 @@ dist/
 *.zip
 .DS_Store
 Thumbs.db
+# PowerShell module cache from sandboxed test runs
+Microsoft/

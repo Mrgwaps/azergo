@@ -18,7 +18,9 @@
 #   --keep-proxy             Leave the proxy running after Claude exits.
 #   --auth auto|sso|login|profile  How to sign in. sso: IAM Identity Center (aws sso login).
 #                            login: AWS Management Console sign-in (aws login). profile: any other
-#                            profile you refresh yourself. auto (default) reads it from ~/.aws/config.
+#                            profile you refresh yourself. apikey: Amazon Bedrock API key.
+#                            auto (default) reads it from config.json / ~/.aws/config.
+#   --api-key-file PATH      Use the Bedrock API key in PATH (implies --auth apikey).
 #   --no-login               Skip the AWS sign-in check (CI, or credentials from env vars).
 #
 # Anything the launcher does not recognise is passed through to `claude`.
@@ -39,7 +41,8 @@ $ErrLog      = Join-Path $LogDir 'proxy.err.log'
 
 $Defaults = [ordered]@{
     profile         = 'azergo'
-    authMethod      = 'auto'             # auto | sso | login | profile
+    authMethod      = 'auto'             # auto | login | sso | profile | apikey
+    apiKeyFile      = ''                 # apikey: file holding the Bedrock API key (read at proxy start, never copied)
     region          = 'us-west-2'
     mode            = 'hybrid'
     backend         = 'converse'
@@ -107,8 +110,28 @@ function Test-AwsSession($cfg) {
     return ($LASTEXITCODE -eq 0)
 }
 
+function Get-BedrockApiKey($cfg) {
+    # Long-term or short-term Bedrock API key: from AWS_BEARER_TOKEN_BEDROCK, or read from
+    # apiKeyFile at proxy start (the first ABSK... / bedrock-api-key-... token in the file).
+    # The key is only ever handed to the proxy process; it is never written anywhere.
+    if ($script:EnvApiKey) { return $script:EnvApiKey }
+    $file = [string]$cfg.apiKeyFile
+    if (-not $file) { Fail 'authMethod apikey needs AWS_BEARER_TOKEN_BEDROCK in the environment or apiKeyFile in ~/.azergo/config.json.' }
+    if (-not (Test-Path -LiteralPath $file)) { Fail "Bedrock API key file not found: $file" }
+    $m = [regex]::Match((Get-Content -LiteralPath $file -Raw), '(ABSK[A-Za-z0-9+/=]{20,}|bedrock-api-key-[A-Za-z0-9+/=%._-]{20,})')
+    if (-not $m.Success) { Fail "No Bedrock API key (ABSK... or bedrock-api-key-...) found in $file" }
+    return $m.Value
+}
+
+function Get-KeyPrint([string]$key) {
+    if (-not $key) { return '' }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    return (($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($key)) | Select-Object -First 8 | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
 function Invoke-Login($cfg, [switch]$Force) {
     $ErrorActionPreference = 'Continue'
+    if ($cfg.authMethod -eq 'apikey') { [void](Get-BedrockApiKey $cfg); return }   # nothing to sign in to
     if ($script:NoLogin -and -not $Force) { return }
     if (-not $Force -and (Test-AwsSession $cfg)) { return }
     $aws = Get-AwsExe
@@ -152,8 +175,9 @@ function Get-ProfileSettings([string]$name) {
 
 function Resolve-AuthMethod($cfg) {
     $m = [string]$cfg.authMethod
-    if ($m -in @('sso', 'login', 'profile')) { return $m }
-    if ($m -and $m -ne 'auto') { Fail "Unknown auth method '$m'. Use auto, sso, login or profile." }
+    if ($m -in @('sso', 'login', 'profile', 'apikey')) { return $m }
+    if ($m -and $m -ne 'auto') { Fail "Unknown auth method '$m'. Use auto, sso, login, profile or apikey." }
+    if ($cfg.apiKeyFile) { return 'apikey' }
     $s = Get-ProfileSettings $cfg.profile
     if ($s.ContainsKey('login_session')) { return 'login' }
     if ($s.ContainsKey('sso_session') -or $s.ContainsKey('sso_start_url')) { return 'sso' }
@@ -182,6 +206,7 @@ function Get-SdkProfile($cfg) {
     # as they are. Console sign-in (aws login) credentials are handed over through a helper
     # profile whose credential_process asks the AWS CLI for them, so boto3 refreshes them
     # whatever its version, and the CLI keeps renewing them from its refresh token.
+    if ($cfg.authMethod -eq 'apikey') { return '' }
     if ($cfg.authMethod -ne 'login') { return $cfg.profile }
     $name = "$($cfg.profile)-azergo-creds"
     $want = @(
@@ -205,7 +230,7 @@ function Get-MasterKey {
 }
 
 function Get-ErgoEntry($cfg) {
-    if ($cfg.backend -eq 'openai') {
+    if ($cfg.backend -eq 'openai' -or $cfg.authMethod -eq 'apikey') {
         return @"
   - model_name: $($cfg.ergoModel)
     litellm_params:
@@ -236,6 +261,15 @@ function Get-PlannerEntry($cfg, [string]$name, [string]$bedrockId) {
 "@
     }
     if (-not $bedrockId) { Fail "Hybrid mode needs a Bedrock inference profile ID for '$name'. Run azergo-setup, or set opusModel/sonnetModel in $ConfigPath." }
+    if ($cfg.authMethod -eq 'apikey') {
+        return @"
+  - model_name: $name
+    litellm_params:
+      model: bedrock/$bedrockId
+      api_key: os.environ/AWS_BEARER_TOKEN_BEDROCK
+      aws_region_name: $($cfg.region)
+"@
+    }
     return @"
   - model_name: $name
     litellm_params:
@@ -261,7 +295,8 @@ general_settings:
     Set-Content -Path $YamlPath -Value $yaml -Encoding utf8
     Protect-File $YamlPath
     $sha = [System.Security.Cryptography.SHA256]::Create()
-    $hash = ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($yaml + "|" + $cfg.profile + "|" + $cfg.backend)) | ForEach-Object { $_.ToString('x2') }) -join ''
+    # The key fingerprint makes a changed Bedrock API key restart the proxy; the key itself is never written.
+    $hash = ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($yaml + "|" + $cfg.profile + "|" + $cfg.backend + "|" + $cfg.authMethod + "|" + $script:ApiKeyPrint)) | ForEach-Object { $_.ToString('x2') }) -join ''
     return $hash
 }
 
@@ -308,13 +343,16 @@ function Start-Proxy($cfg) {
     Initialize-Home
     $port = [int]$cfg.port
     $cfg.sdkProfile = Get-SdkProfile $cfg
+    $apiKey = $null
+    if ($cfg.authMethod -eq 'apikey') { $apiKey = Get-BedrockApiKey $cfg }
+    $script:ApiKeyPrint = Get-KeyPrint $apiKey
     $hash = New-LiteLLMConfig $cfg (Get-MasterKey)
     $st = Get-State
     $healthy = Test-Health $port
 
     if ($healthy) {
         $tokenStale = $false
-        if ($st -and $cfg.backend -eq 'openai' -and $st.PSObject.Properties['mintedAt'] -and $st.mintedAt) {
+        if ($st -and $cfg.backend -eq 'openai' -and $cfg.authMethod -ne 'apikey' -and $st.PSObject.Properties['mintedAt'] -and $st.mintedAt) {
             $tokenStale = ((Get-Date) - [datetime]$st.mintedAt).TotalMinutes -gt 50
         }
         if ($st -and $st.hash -eq $hash -and -not $tokenStale) { Write-Az "Reusing proxy on 127.0.0.1:$port."; return }
@@ -326,13 +364,17 @@ function Start-Proxy($cfg) {
     $saved = @{}
     $envs = @{ AWS_PROFILE = $cfg.sdkProfile; AWS_REGION = $cfg.region; AWS_DEFAULT_REGION = $cfg.region; PYTHONIOENCODING = 'utf-8'; PYTHONUTF8 = '1' }
     $minted = $null
-    if ($cfg.backend -eq 'openai') { $envs['AWS_BEARER_TOKEN_BEDROCK'] = Get-ShortTermKey $cfg; $minted = (Get-Date).ToString('o') }
+    if ($apiKey) { $envs['AWS_BEARER_TOKEN_BEDROCK'] = $apiKey }
+    elseif ($cfg.backend -eq 'openai') { $envs['AWS_BEARER_TOKEN_BEDROCK'] = Get-ShortTermKey $cfg; $minted = (Get-Date).ToString('o') }
     foreach ($k in $envs.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $envs[$k]) }
+    # Start-Process without -Redirect* goes through ShellExecute, which hands the proxy none of
+    # our handles. With redirection it would inherit them, and a caller reading our output through
+    # a pipe (Claude Code's Bash tool, `claude-ergo doctor | ...`) would wait until the proxy exits.
+    # The environment (AWS_PROFILE / AWS_BEARER_TOKEN_BEDROCK) is still inherited; cmd.exe writes the logs.
     try {
-        $argLine = "tool run --from ""litellm[proxy]"" litellm --config ""$YamlPath"" --host 127.0.0.1 --port $port"
+        $cmdLine = "/d /s /c """"$uv"" tool run --from ""litellm[proxy]"" litellm --config ""$YamlPath"" --host 127.0.0.1 --port $port 1>""$OutLog"" 2>""$ErrLog"""""
         Write-Az "Starting LiteLLM proxy in the background on 127.0.0.1:$port (first run downloads LiteLLM)..."
-        $p = Start-Process -FilePath $uv -ArgumentList $argLine -WindowStyle Hidden -PassThru `
-                -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog
+        $p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList $cmdLine -WindowStyle Hidden -PassThru
     } finally {
         foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
     }
@@ -407,8 +449,14 @@ function Show-Status($cfg) {
     Write-Host "Auth        : $($cfg.authMethod)"
     Write-Host "Ergo model  : $($cfg.ergoModel)"
     if ($cfg.mode -eq 'hybrid') { Write-Host "Planner     : $($cfg.plannerProvider)  opus=$($cfg.opusModel) sonnet=$($cfg.sonnetModel)  main=$($cfg.mainModel)" }
-    $aws = if (Test-AwsSession $cfg) { 'signed in' } else { 'NOT signed in (run: claude-ergo login)' }
-    Write-Host "AWS session : $aws"
+    if ($cfg.authMethod -eq 'apikey') {
+        $src = if ($script:EnvApiKey) { 'AWS_BEARER_TOKEN_BEDROCK env var' } else { [string]$cfg.apiKeyFile }
+        $found = if ($script:EnvApiKey -or ($cfg.apiKeyFile -and (Test-Path -LiteralPath $cfg.apiKeyFile))) { 'found' } else { 'NOT FOUND' }
+        Write-Host "API key     : $found ($src)"
+    } else {
+        $aws = if (Test-AwsSession $cfg) { 'signed in' } else { 'NOT signed in (run: claude-ergo login)' }
+        Write-Host "AWS session : $aws"
+    }
     $h = Test-Health ([int]$cfg.port)
     if ($h -and $st) { Write-Host "Proxy       : running pid $($st.pid) on 127.0.0.1:$($st.port) ($($st.mode)/$($st.backend))" }
     elseif ($h) { Write-Host "Proxy       : port $($cfg.port) answers but is not managed by claude-ergo" }
@@ -438,6 +486,8 @@ function Invoke-Doctor($cfg) {
 
 # ---------------- argument parsing ----------------
 $script:NoLogin = [bool]$env:AZERGO_NO_LOGIN
+$script:EnvApiKey = $env:AWS_BEARER_TOKEN_BEDROCK   # captured before it is removed from Claude Code's environment
+$script:ApiKeyPrint = ''
 $action = 'run'
 $claudeArgs = New-Object System.Collections.Generic.List[string]
 $overrides = @{}
@@ -454,6 +504,7 @@ while ($i -lt $rest.Count) {
         '--region'     { $overrides.region = [string]$rest[$i + 1]; $i += 2; continue }
         '--backend'    { $overrides.backend = [string]$rest[$i + 1]; $i += 2; continue }
         '--auth'       { $overrides.authMethod = [string]$rest[$i + 1]; $i += 2; continue }
+        '--api-key-file' { $overrides.apiKeyFile = [string]$rest[$i + 1]; $overrides.authMethod = 'apikey'; $i += 2; continue }
         '--port'       { $overrides.port = [int]$rest[$i + 1]; $i += 2; continue }
         '--keep-proxy' { $overrides.keepProxy = $true; $i += 1; continue }
         '--no-login'   { $script:NoLogin = $true; $i += 1; continue }

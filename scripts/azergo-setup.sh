@@ -2,13 +2,13 @@
 # azergo-setup.sh - one-time setup on macOS/Linux: AWS CLI profile (aws login by default, or IAM Identity Center), Bedrock checks,
 # hybrid model discovery, and installing `claude-ergo` into ~/.local/bin.
 #
-#   ./azergo-setup.sh [--auth login|sso|profile] [--profile azergo] [--sso-start-url URL] [--sso-region us-east-1]
+#   ./azergo-setup.sh [--auth login|sso|profile|apikey] [--api-key-file PATH] [--profile azergo] [--sso-start-url URL] [--sso-region us-east-1]
 #                     [--account-id 123456789012] [--role-name BedrockErgoUser] [--region us-west-2]
 #                     [--mode hybrid|ergo] [--backend converse|openai] [--planner bedrock|anthropic]
 #                     [--main-model opusplan|opus|sonnet] [--use-existing-profile]
 set -euo pipefail
 AUTH=login PROFILE=azergo REGION=us-west-2 MODE=hybrid BACKEND=converse PLANNER=bedrock MAIN=opusplan
-START_URL="" SSO_REGION="" ACCOUNT="" ROLE="" EXISTING=false OPUS="" SONNET=""
+START_URL="" SSO_REGION="" ACCOUNT="" ROLE="" EXISTING=false OPUS="" SONNET="" API_KEY_FILE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile) PROFILE="$2"; shift 2;;         --sso-start-url) START_URL="$2"; shift 2;;
@@ -18,6 +18,7 @@ while [[ $# -gt 0 ]]; do
     --planner) PLANNER="$2"; shift 2;;         --main-model) MAIN="$2"; shift 2;;
     --opus-model) OPUS="$2"; shift 2;;         --sonnet-model) SONNET="$2"; shift 2;;
     --auth) AUTH="$2"; AUTH_SET=1; shift 2;;
+    --api-key-file) API_KEY_FILE="$2"; [[ -n "${AUTH_SET:-}" ]] || AUTH=apikey; shift 2;;
     --use-existing-profile) EXISTING=true; shift;;
     *) echo "unknown option $1" >&2; exit 2;;
   esac
@@ -26,7 +27,7 @@ say() { printf '\033[36m[azergo]\033[0m %s\n' "$*"; }
 ask() { local v="$2"; [[ -n "$v" ]] && { echo "$v"; return; }; read -r -p "$1${3:+ [$3]}: " v; echo "${v:-$3}"; }
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-command -v aws >/dev/null || { echo "Install AWS CLI v2 first: https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"; exit 1; }
+[[ "$AUTH" == apikey ]] || command -v aws >/dev/null || { echo "Install AWS CLI v2 first: https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"; exit 1; }
 command -v uv  >/dev/null || { say "Installing uv..."; curl -LsSf https://astral.sh/uv/install.sh | sh; }
 command -v python3 >/dev/null || { echo "python3 is required"; exit 1; }
 
@@ -82,13 +83,32 @@ PY
   say "Wrote [profile $PROFILE] to ~/.aws/config"
 fi
 
-if ! aws sts get-caller-identity --profile "$PROFILE" >/dev/null 2>&1; then
+if [[ "$AUTH" == apikey ]]; then
+  API_KEY_FILE="$(ask 'Path to the text file holding your Bedrock API key' "$API_KEY_FILE")"
+  [[ -f "$API_KEY_FILE" ]] || { echo "API key file not found: $API_KEY_FILE"; exit 1; }
+  KEY="$(grep -oE 'ABSK[A-Za-z0-9+/=]{20,}|bedrock-api-key-[A-Za-z0-9+/=%._-]{20,}' "$API_KEY_FILE" | head -n1 || true)"
+  [[ -n "$KEY" ]] || { echo "No Bedrock API key (ABSK... or bedrock-api-key-...) found in $API_KEY_FILE"; exit 1; }
+  say "Found a Bedrock API key in the file (it stays there; azergo reads it each time the proxy starts)."
+  # The key goes to curl through a process substitution, not the command line.
+  if R="$(curl -sS -m 180 "https://bedrock-runtime.${REGION}.amazonaws.com/openai/v1/chat/completions" \
+          -H @<(printf 'Authorization: Bearer %s\n' "$KEY") -H 'content-type: application/json' \
+          -d '{"model":"global.amazon.ergo-1.0","max_completion_tokens":8192,"messages":[{"role":"user","content":"Reply with exactly: OK"}]}')"; then
+    if grep -q '"choices"' <<<"$R"; then say "Amazon Ergo-1.0 answered."; else
+      say "Test call to Ergo failed: $(cut -c1-300 <<<"$R")"
+      grep -q 'not authorized' <<<"$R" && say "Attach iam/ergo-permission-set-policy.json (or AmazonBedrockLimitedAccess) to the IAM user behind this key."
+    fi
+  fi
+  unset KEY
+  [[ "$MODE" != hybrid || "$PLANNER" != bedrock || ( -n "$OPUS" && -n "$SONNET" ) ]] || \
+    say "Hybrid mode with an API key cannot list models; pass --opus-model and --sonnet-model, or use --mode ergo."
+elif ! aws sts get-caller-identity --profile "$PROFILE" >/dev/null 2>&1; then
   case "$AUTH" in
     login) aws login --profile "$PROFILE" --region "$REGION";;
     sso)   aws sso login --profile "$PROFILE";;
     *)     echo "Profile '$PROFILE' has no valid credentials; refresh them or use --auth login"; exit 1;;
   esac
 fi
+if [[ "$AUTH" != apikey ]]; then
 say "Signed in as $(aws sts get-caller-identity --profile "$PROFILE" --query Arn --output text)"
 aws bedrock get-inference-profile --inference-profile-identifier global.amazon.ergo-1.0 --profile "$PROFILE" --region "$REGION" >/dev/null 2>&1 \
   && say "Amazon Ergo-1.0 is visible in this account." || say "Could not read global.amazon.ergo-1.0 in $REGION (check model access / IAM policy)."
@@ -100,15 +120,18 @@ if [[ "$MODE" == hybrid && "$PLANNER" == bedrock && ( -z "$OPUS" || -z "$SONNET"
   [[ -n "$OPUS" ]] || OPUS="$(pick opus)"; [[ -n "$SONNET" ]] || SONNET="$(pick sonnet)"
   say "Opus -> ${OPUS:-not found}   Sonnet -> ${SONNET:-not found}"
 fi
+fi
 
 mkdir -p ~/.azergo && chmod 700 ~/.azergo
-python3 - ~/.azergo/config.json <<PY
+python3 - ~/.azergo/config.json "$API_KEY_FILE" <<PY
 import json, os, sys
-p = sys.argv[1]
+p, keyfile = sys.argv[1], sys.argv[2]
 c = json.load(open(p)) if os.path.exists(p) else {}
 c.update(profile="$PROFILE", authMethod="$AUTH", region="$REGION", mode="$MODE", backend="$BACKEND", plannerProvider="$PLANNER", mainModel="$MAIN")
 if "$OPUS": c["opusModel"] = "$OPUS"
 if "$SONNET": c["sonnetModel"] = "$SONNET"
+if "$AUTH" == "apikey": c["apiKeyFile"] = keyfile
+else: c.pop("apiKeyFile", None)
 json.dump(c, open(p, "w"), indent=2)
 PY
 mkdir -p ~/.local/bin

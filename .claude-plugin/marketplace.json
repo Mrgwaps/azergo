@@ -12,7 +12,7 @@
       "name": "azergo",
       "source": "./",
       "description": "Run Claude Code on Amazon Ergo-1.0 via Amazon Bedrock with aws login or IAM Identity Center auth and a hybrid Claude + Ergo mode.",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "author": { "name": "mrgwaps" },
       "category": "development"
     }

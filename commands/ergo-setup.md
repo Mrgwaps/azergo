@@ -12,6 +12,10 @@ Help the user set up azergo. Use the `amazon-ergo` skill for background.
    - **sso**: IAM Identity Center. Only if they already have it. Ask for the start URL, the
      Identity Center region, the AWS account ID and the permission set name. See
      `${CLAUDE_PLUGIN_ROOT}/docs/iam-identity-center.md`.
+   - **apikey**: an Amazon Bedrock API key kept in a text file. Ask for the file path, never
+     for the key itself. Add `-AuthMethod apikey -ApiKeyFile <path>` (Windows) or
+     `--auth apikey --api-key-file <path>` (macOS/Linux). Hybrid mode then needs explicit
+     `-OpusModel`/`-SonnetModel`, because an API key cannot list models.
    - With `--use-existing-profile`, the script detects the method from the profile.
 2. Run the setup script non-interactively, with the Bedrock region (default `us-west-2`) and
    the mode:

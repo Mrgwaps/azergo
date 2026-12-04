@@ -79,6 +79,14 @@ Inside Claude Code you can run `/azergo:ergo-setup` instead.
 
 Already have a profile (`aws login`, SSO or anything else)? Use `.\scripts\azergo-setup.ps1 -UseExistingProfile -Profile my-profile`.
 
+**Amazon Bedrock API key instead?** Keep the key in a text file. azergo reads it each time the proxy starts, never copies it, and never passes it to Claude Code:
+
+```powershell
+.\scripts\azergo-setup.ps1 -AuthMethod apikey -ApiKeyFile D:\secrets\bedrock_key.txt -Mode ergo
+```
+
+The file can hold other text too: the first `ABSK...` or `bedrock-api-key-...` token is used, and `AWS_BEARER_TOKEN_BEDROCK` also works. The IAM user behind the key needs [`iam/ergo-permission-set-policy.json`](iam/ergo-permission-set-policy.json). An API key can only call models, not list them, so hybrid mode needs `-OpusModel` and `-SonnetModel`.
+
 ### 3. Code
 
 ```bash
@@ -120,7 +128,8 @@ Set it to `anthropic` to use Anthropic's API instead. The proxy then reads `ANTH
 |---|---|---|
 | `--mode ergo\|hybrid` | `hybrid` | model routing |
 | `--profile NAME` | `azergo` | AWS CLI profile |
-| `--auth auto\|login\|sso\|profile` | `auto` | how to sign in; `auto` reads it from the profile |
+| `--auth auto\|login\|sso\|profile\|apikey` | `auto` | how to sign in; `auto` reads it from config.json / the profile |
+| `--api-key-file PATH` | | use the Bedrock API key in PATH (implies `--auth apikey`) |
 | `--region R` | `us-west-2` | Bedrock runtime region |
 | `--backend converse\|openai` | `converse` | `converse`: SigV4 with auto-refreshing credentials. `openai`: the documented `/openai/v1` endpoint with a short-term key minted from the profile, re-minted every 50 minutes |
 | `--port N` | `4000` | local proxy port |
@@ -137,7 +146,8 @@ just ask it things like *"why is Ergo returning 403?"*.
 
 ## Security notes
 
-- No long-term AWS keys or Bedrock API keys are needed or stored. Credentials are short-lived and come from `aws login` or the SSO cache.
+- No long-term AWS keys are needed. With `aws login` or SSO, credentials are short-lived and refresh automatically.
+- With a Bedrock API key, the key stays in your own file. It is read at proxy start, passed only to the proxy process through its environment (never on a command line), and removed from Claude Code's environment. Prefer `aws login` where you can, because API keys are long-lived.
 - The proxy listens on `127.0.0.1` only and requires a random master key. The key is in
   `~/.azergo/master_key` (owner-only) and is passed to Claude Code as `ANTHROPIC_AUTH_TOKEN`.
 - `ANTHROPIC_API_KEY` and `AWS_BEARER_TOKEN_BEDROCK` are removed from the Claude Code process environment.
