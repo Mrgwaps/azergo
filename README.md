@@ -204,7 +204,8 @@ just ask it things like *"why is Ergo returning 403?"*.
 skills/amazon-ergo/SKILL.md
 commands/         ergo-setup, ergo-status, ergo-doctor, ergo-mode
 agents/           ergo-executor (execution subagent for hybrid mode)
-scripts/          claude-ergo(.ps1|.cmd), azergo-setup(.ps1|.sh), aws-keyfile-creds(.ps1)
+scripts/          claude-ergo(.ps1|.cmd), azergo-setup(.ps1|.sh), aws-keyfile-creds(.ps1), azergo-router.py
+tests/            router tests: python -m unittest discover -s tests
 iam/              permission-set policy
 docs/             aws login guide, IAM Identity Center admin guide
 assets/           hero image (hero.html is its source)
