@@ -1,7 +1,7 @@
 {
   "name": "azergo",
   "version": "1.4.0",
-  "description": "Run Claude Code on Amazon Ergo-1.0 (Amazon Bedrock) with aws login (console sign-in) or IAM Identity Center auth, a single background launcher, and a hybrid mode where Opus / Sonnet plan on your own Claude account and Ergo executes.",
+  "description": "Run Amazon Ergo-1.0 (Amazon Bedrock) inside Claude Code. Hybrid mode (default): Opus / Sonnet plan on your own Claude subscription or API key, and subagents run on Ergo through a local router. Sign in to AWS with aws login, IAM Identity Center, an access key file or a Bedrock API key.",
   "author": {
     "name": "mrgwaps",
     "url": "https://github.com/Mrgwaps"
@@ -9,5 +9,5 @@
   "homepage": "https://github.com/Mrgwaps/azergo",
   "repository": "https://github.com/Mrgwaps/azergo",
   "license": "MIT",
-  "keywords": ["amazon", "bedrock", "ergo", "aws-login", "aws-sso", "iam-identity-center", "litellm", "hybrid", "subagents"]
+  "keywords": ["amazon", "bedrock", "ergo", "aws-login", "aws-sso", "iam-identity-center", "litellm", "hybrid", "subagents", "claude-subscription", "router"]
 }
