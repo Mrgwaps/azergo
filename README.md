@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/hero.png" alt="azergo: Amazon Ergo-1.0 inside Claude Code" width="100%">
+  <img src="assets/hero.png" alt="azergo v1.4.0: a local router sends subagents to Amazon Ergo-1.0 and planning to Claude Opus and Sonnet on your own Claude plan" width="100%">
 </p>
 
 <p align="center">
