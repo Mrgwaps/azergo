@@ -4,10 +4,10 @@
 #
 #   ./azergo-setup.sh [--auth login|sso|profile|keyfile|apikey] [--access-key-file PATH] [--api-key-file PATH] [--profile azergo] [--sso-start-url URL] [--sso-region us-east-1]
 #                     [--account-id 123456789012] [--role-name BedrockErgoUser] [--region us-west-2]
-#                     [--mode hybrid|ergo] [--backend converse|openai] [--planner bedrock|anthropic]
+#                     [--mode hybrid|ergo] [--backend converse|openai] [--planner claude|bedrock|anthropic]
 #                     [--main-model opusplan|opus|sonnet] [--use-existing-profile]
 set -euo pipefail
-AUTH=login PROFILE=azergo REGION=us-west-2 MODE=hybrid BACKEND=converse PLANNER=bedrock MAIN=opusplan
+AUTH=login PROFILE=azergo REGION=us-west-2 MODE=hybrid BACKEND=converse PLANNER=claude MAIN=opusplan
 START_URL="" SSO_REGION="" ACCOUNT="" ROLE="" EXISTING=false OPUS="" SONNET="" API_KEY_FILE="" ACCESS_KEY_FILE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -156,4 +156,8 @@ PY
 mkdir -p ~/.local/bin
 install -m 755 "$DIR/claude-ergo" ~/.local/bin/claude-ergo
 install -m 755 "$DIR/aws-keyfile-creds" ~/.local/bin/aws-keyfile-creds
+install -m 644 "$DIR/azergo-router.py" ~/.local/bin/azergo-router.py
 say "Installed ~/.local/bin/claude-ergo. Run: claude-ergo   (or: claude-ergo doctor)"
+if [[ "$MODE" == hybrid && "$PLANNER" == claude ]]; then
+  say "Hybrid mode runs Opus / Sonnet on your own Claude account: sign in when Claude Code asks (or run: claude auth login)."
+fi

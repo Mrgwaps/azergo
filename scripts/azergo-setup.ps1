@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
   One-time setup for azergo: AWS CLI profile (console sign-in via `aws login`, or IAM Identity Center), Bedrock checks,
-  hybrid model discovery and installing the `claude-ergo` launcher on your PATH.
+  and installing the `claude-ergo` launcher on your PATH. In hybrid mode (the default) Opus and Sonnet run on your own
+  Claude account (the sign-in Claude Code already uses), and only Ergo goes through AWS.
 
 .EXAMPLE
   # Default: sign in with your normal AWS console login (aws login). No Organization or Identity Center needed.
@@ -41,8 +42,8 @@ param(
     [string]$Region = 'us-west-2',
     [ValidateSet('ergo', 'hybrid')][string]$Mode = 'hybrid',
     [ValidateSet('converse', 'openai')][string]$Backend = 'converse',
-    [ValidateSet('bedrock', 'anthropic')][string]$PlannerProvider = 'bedrock',
-    [ValidateSet('opusplan', 'opus', 'sonnet')][string]$MainModel = 'opusplan',
+    [ValidateSet('claude', 'bedrock', 'anthropic')][string]$PlannerProvider = 'claude',
+    [ValidateSet('opusplan', 'opus', 'sonnet', 'default')][string]$MainModel = 'opusplan',
     [string]$OpusModel,
     [string]$SonnetModel,
     [int]$Port = 4000,
@@ -274,6 +275,7 @@ if (-not (Test-Path $BinDir)) { New-Item -ItemType Directory -Path $BinDir | Out
 Copy-Item (Join-Path $ScriptDir 'claude-ergo.ps1') $BinDir -Force
 Copy-Item (Join-Path $ScriptDir 'claude-ergo.cmd') $BinDir -Force
 Copy-Item (Join-Path $ScriptDir 'aws-keyfile-creds.ps1') $BinDir -Force
+Copy-Item (Join-Path $ScriptDir 'azergo-router.py') $BinDir -Force
 if (-not $NoPath) {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (($userPath -split ';') -notcontains $BinDir) {
@@ -285,4 +287,7 @@ $other = if ($cfg.mode -eq 'hybrid') { 'ergo' } else { 'hybrid' }
 Say "Done. Start Claude Code on Ergo with:  claude-ergo                ($($cfg.mode) mode, $AuthMethod auth)" 'Green'
 Say "                                     claude-ergo --mode $other  (one run in $other mode)" 'Green'
 Say 'Smoke test:                          claude-ergo doctor' 'Green'
+if ($cfg.mode -eq 'hybrid' -and $cfg.plannerProvider -eq 'claude') {
+    Say 'Hybrid mode runs Opus / Sonnet on your own Claude account: sign in when Claude Code asks (or run: claude auth login).' 'Green'
+}
 

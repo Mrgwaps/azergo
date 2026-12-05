@@ -8,12 +8,16 @@ description: Set up, authenticate, run and troubleshoot Claude Code on Amazon Er
 Claude Code speaks the Anthropic Messages API. Amazon Ergo-1.0 on Bedrock speaks
 OpenAI-compatible Chat/Responses, Converse and InvokeModel. azergo bridges them with a
 **local LiteLLM proxy** that `claude-ergo` starts in the background, so one command
-does everything that would otherwise take two terminals.
+does everything that would otherwise take two terminals. A small router
+(`scripts/azergo-router.py`, Python standard library only) sits in front of it and picks
+the route from the model each request names.
 
 ```
 claude-ergo ──► aws login | aws sso login (only if expired)
-            ──► LiteLLM proxy 127.0.0.1:4000 (background, reused, auto-stopped)
-            ──► claude  (ANTHROPIC_BASE_URL=proxy, per-mode model env vars)
+            ──► azergo router 127.0.0.1:4000 (background, reused, auto-stopped)
+                  ├─ Ergo           ──► LiteLLM 127.0.0.1:4001 ──► Bedrock
+                  └─ any other model ──► api.anthropic.com with Claude Code's own sign-in
+            ──► claude  (ANTHROPIC_BASE_URL=router, per-mode model env vars)
 ```
 
 Plugin root: `${CLAUDE_PLUGIN_ROOT}`. Scripts live in `${CLAUDE_PLUGIN_ROOT}/scripts`.
@@ -34,11 +38,20 @@ User state lives in `~/.azergo/` (`config.json`, generated `litellm.yaml`, `mast
 | `ergo` | Ergo | Ergo | Ergo | Ergo |
 | `hybrid` (default) | `mainModel` (default `opusplan`: Sonnet) | Opus | **Ergo** | **Ergo** |
 
-Hybrid sets `ANTHROPIC_DEFAULT_OPUS_MODEL` / `ANTHROPIC_DEFAULT_SONNET_MODEL` to proxy aliases
-that route to Claude (on Bedrock with the same AWS profile, or Anthropic's API when
-`plannerProvider` is `anthropic`). It also sets `CLAUDE_CODE_SUBAGENT_MODEL` and
-`ANTHROPIC_DEFAULT_HAIKU_MODEL` to Ergo. In hybrid mode, give large execution work to
-subagents (for example the bundled `ergo-executor` agent) so it runs on Ergo.
+Where hybrid's Opus / Sonnet run is `plannerProvider`:
+
+- `claude` (default): the user's own Claude account. The launcher sets no auth token, so
+  Claude Code uses its normal sign-in (Pro/Max/Team/Enterprise subscription, or the user's
+  `ANTHROPIC_API_KEY`), and the router passes those requests to Anthropic untouched. Usage
+  counts against that Claude account. Nothing about Claude is needed on AWS.
+- `bedrock`: Claude on Bedrock with the same AWS credentials (`opusModel` / `sonnetModel`
+  are inference profile IDs; the account needs Anthropic model access and its use-case form).
+- `anthropic`: Anthropic's API through LiteLLM with `ANTHROPIC_API_KEY`.
+
+Hybrid always sets `CLAUDE_CODE_SUBAGENT_MODEL` and `ANTHROPIC_DEFAULT_HAIKU_MODEL` to Ergo.
+The local key travels in the `x-azergo-key` header (`ANTHROPIC_CUSTOM_HEADERS`). In hybrid
+mode, give large execution work to subagents (for example the bundled `ergo-executor`
+agent) so it runs on Ergo.
 
 ## Sign-in methods (`authMethod`, auto-detected from the profile)
 
@@ -73,8 +86,12 @@ subagents (for example the bundled `ergo-executor` agent) so it runs on Ergo.
   the user to run it in their own terminal when you can't answer its prompts. Pass every
   value as a flag to run it non-interactively.
 - Status, start, stop and logs: `claude-ergo status|start|stop|logs`. End-to-end test:
-  `claude-ergo doctor`, which sends a tiny request through the proxy to Ergo and, in hybrid
-  mode, to Opus.
+  `claude-ergo doctor`, which sends a tiny request through the proxy to Ergo. With the
+  `claude` planner it also checks the route to Anthropic and whether Claude Code is signed
+  in (only Claude Code holds that sign-in, so doctor can't make a real Opus call). With the
+  `bedrock` planner it sends a request to Opus.
+- Router debugging: set `AZERGO_ROUTER_DEBUG=1` before `claude-ergo restart`; the log then
+  shows each request's method, path and route (never headers or bodies).
 - Change mode for one run: `claude-ergo --mode ergo`. Change it permanently: edit `mode` in
   `~/.azergo/config.json`.
 - The running Claude Code session cannot switch its own backend. Tell the user to exit and
@@ -97,3 +114,6 @@ subagents (for example the bundled `ergo-executor` agent) so it runs on Ergo.
 | proxy auth error | `~/.azergo/master_key` changed while sessions were open; `claude-ergo restart` |
 | launcher seems ignored | `~/.claude/settings.json` `env` sets `ANTHROPIC_MODEL`/`CLAUDE_CODE_USE_BEDROCK`; remove them |
 | proxy won't start | `claude-ergo logs`; first run downloads LiteLLM via `uv` and can take a minute |
+| `Not logged in · Please run /login` in hybrid mode | the `claude` planner uses the user's Claude account: `claude auth login` |
+| Bedrock: `Model use case details have not been submitted` / use-case API denied by an SCP | the account can't unlock Claude on Bedrock; use the default `claude` planner |
+| `[claude-code:unrecognized_model]` line on stderr | a notice that Claude Code doesn't know the Ergo name; harmless |

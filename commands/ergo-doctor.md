@@ -1,5 +1,5 @@
 ---
-description: End-to-end check of the Ergo setup (SSO sign-in, proxy, a test request to Ergo and the hybrid planner)
+description: End-to-end check of the Ergo setup (AWS sign-in, proxy, a test request to Ergo, and the hybrid planner's route and sign-in)
 ---
 
 Run `claude-ergo doctor`. If it is not on PATH, use the Windows fallback

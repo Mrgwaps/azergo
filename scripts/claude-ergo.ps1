@@ -1,7 +1,8 @@
 # claude-ergo.ps1 - one-command launcher for Claude Code on Amazon Ergo-1.0 (Amazon Bedrock)
 #
-# Starts (or reuses) a LiteLLM proxy in the background, authenticated with your
-# AWS CLI profile (IAM Identity Center or console sign-in), then launches Claude Code pointed at it.
+# Starts (or reuses) a small local router in the background, then launches Claude Code pointed at it.
+# The router sends Ergo requests to a LiteLLM proxy signed in with your AWS credentials, and Claude
+# (Opus / Sonnet) requests straight to Anthropic on your own Claude account.
 # The proxy stops by itself when the last claude-ergo session exits.
 #
 # Usage:
@@ -10,6 +11,9 @@
 #
 # Launcher options (override ~/.azergo/config.json for this run):
 #   --mode ergo|hybrid       ergo: everything on Ergo. hybrid: Claude plans, Ergo executes subagents.
+#   --planner claude|bedrock|anthropic  Where hybrid mode's Opus / Sonnet run. claude (default): your
+#                            own Claude sign-in (subscription or ANTHROPIC_API_KEY), sent straight to
+#                            Anthropic. bedrock: Claude on Bedrock. anthropic: API key through LiteLLM.
 #   --profile NAME           AWS CLI profile (IAM Identity Center or aws login). Default: azergo
 #   --region REGION          Bedrock runtime region. Default: us-west-2
 #   --backend converse|openai  converse: SigV4 with auto-refreshing SSO creds (default).
@@ -51,12 +55,14 @@ $Defaults = [ordered]@{
     port            = 4000
     ergoModel       = 'global.amazon.ergo-1.0'
     reasoningEffort = 'medium'
-    plannerProvider = 'bedrock'          # bedrock | anthropic
-    opusName        = 'claude-opus-5-5'  # model name Claude Code sees for Opus
+    plannerProvider = 'claude'           # claude: your own Claude sign-in (subscription or API key), sent
+                                         #   straight to Anthropic. bedrock: Claude on Bedrock. anthropic: API key via LiteLLM.
+    opusName        = 'claude-opus-5-5'  # model name Claude Code sees for Opus (bedrock / anthropic planners)
     sonnetName      = 'claude-sonnet-5-5'
     opusModel       = ''                 # Bedrock inference profile ID for Opus (hybrid + bedrock planner)
     sonnetModel     = ''                 # Bedrock inference profile ID for Sonnet
-    mainModel       = 'opusplan'         # hybrid main-loop model: opusplan | opus | sonnet
+    mainModel       = 'opusplan'         # hybrid main-loop model: opusplan | opus | sonnet | default (your /model choice)
+    anthropicUrl    = 'https://api.anthropic.com'   # where the router sends Claude requests (claude planner)
     keepProxy       = $false
     healthTimeout   = 300
 }
@@ -315,9 +321,18 @@ function Get-PlannerEntry($cfg, [string]$name, [string]$bedrockId) {
 "@
 }
 
+function Test-ClaudePlanner($cfg) { return ($cfg.mode -eq 'hybrid' -and $cfg.plannerProvider -eq 'claude') }
+
+function Get-LocalModels($cfg) {
+    # Model names the local proxy serves. Every other model goes to Anthropic with Claude Code's own sign-in.
+    $m = @($cfg.ergoModel)
+    if ($cfg.mode -eq 'hybrid' -and -not (Test-ClaudePlanner $cfg)) { $m += @($cfg.opusName, $cfg.sonnetName) }
+    return $m
+}
+
 function New-LiteLLMConfig($cfg, [string]$masterKey) {
     $entries = @(Get-ErgoEntry $cfg)
-    if ($cfg.mode -eq 'hybrid') {
+    if ($cfg.mode -eq 'hybrid' -and -not (Test-ClaudePlanner $cfg)) {
         $entries += Get-PlannerEntry $cfg $cfg.opusName $cfg.opusModel
         $entries += Get-PlannerEntry $cfg $cfg.sonnetName $cfg.sonnetModel
     }
@@ -332,7 +347,10 @@ general_settings:
     Protect-File $YamlPath
     $sha = [System.Security.Cryptography.SHA256]::Create()
     # The key fingerprint makes a changed Bedrock API key restart the proxy; the key itself is never written.
-    $hash = ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($yaml + "|" + $cfg.profile + "|" + $cfg.backend + "|" + $cfg.authMethod + "|" + $script:ApiKeyPrint)) | ForEach-Object { $_.ToString('x2') }) -join ''
+    $routerFile = Join-Path $PSScriptRoot 'azergo-router.py'
+    $routerVer = if (Test-Path -LiteralPath $routerFile) { (Get-FileHash -LiteralPath $routerFile -Algorithm SHA256).Hash } else { '' }
+    $routerSig = "router|$routerVer|" + ((Get-LocalModels $cfg) -join ',') + "|" + $cfg.anthropicUrl
+    $hash = ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($yaml + "|" + $cfg.profile + "|" + $cfg.backend + "|" + $cfg.authMethod + "|" + $script:ApiKeyPrint + "|" + $routerSig)) | ForEach-Object { $_.ToString('x2') }) -join ''
     return $hash
 }
 
@@ -407,9 +425,15 @@ function Start-Proxy($cfg) {
     # our handles. With redirection it would inherit them, and a caller reading our output through
     # a pipe (Claude Code's Bash tool, `claude-ergo doctor | ...`) would wait until the proxy exits.
     # The environment (AWS_PROFILE / AWS_BEARER_TOKEN_BEDROCK) is still inherited; cmd.exe writes the logs.
+    # Claude Code talks to azergo-router on $port. The router starts LiteLLM on $port+1 as its child,
+    # sends local models (Ergo, Bedrock Claude) there and every other model straight to Anthropic.
+    $router = Join-Path $PSScriptRoot 'azergo-router.py'
+    if (-not (Test-Path -LiteralPath $router)) { Fail "Missing $router. Re-run azergo-setup to reinstall the launcher." }
+    $up = $port + 1
+    $local = (Get-LocalModels $cfg) -join ','
     try {
-        $cmdLine = "/d /s /c """"$uv"" tool run --from ""litellm[proxy]"" litellm --config ""$YamlPath"" --host 127.0.0.1 --port $port 1>""$OutLog"" 2>""$ErrLog"""""
-        Write-Az "Starting LiteLLM proxy in the background on 127.0.0.1:$port (first run downloads LiteLLM)..."
+        $cmdLine = "/d /s /c """"$uv"" run --no-project --quiet python ""$router"" --port $port --upstream-port $up --key-file ""$KeyPath"" --local-models ""$local"" --anthropic-url ""$($cfg.anthropicUrl)"" -- ""$uv"" tool run --from ""litellm[proxy]"" litellm --config ""$YamlPath"" --host 127.0.0.1 --port $up 1>""$OutLog"" 2>""$ErrLog"""""
+        Write-Az "Starting the proxy in the background on 127.0.0.1:$port (first run downloads LiteLLM)..."
         $p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList $cmdLine -WindowStyle Hidden -PassThru
     } finally {
         foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
@@ -445,13 +469,28 @@ function Unregister-Session($cfg) {
 
 function Set-ClaudeEnv($cfg) {
     $ergo = $cfg.ergoModel
+    $key = Get-MasterKey
     $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:$($cfg.port)"
-    $env:ANTHROPIC_AUTH_TOKEN = Get-MasterKey
-    foreach ($k in @('CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'ANTHROPIC_API_KEY', 'AWS_BEARER_TOKEN_BEDROCK')) {
+    foreach ($k in @('CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'AWS_BEARER_TOKEN_BEDROCK')) {
         Remove-Item "Env:$k" -ErrorAction SilentlyContinue
     }
+    # The local key rides in its own header, so it never replaces your Claude sign-in.
+    $custom = @("x-azergo-key: $key")
+    if ($env:ANTHROPIC_CUSTOM_HEADERS) { $custom += @($env:ANTHROPIC_CUSTOM_HEADERS -split "`n" | Where-Object { $_ -and $_ -notmatch '^\s*x-azergo-key\s*:' }) }
+    $env:ANTHROPIC_CUSTOM_HEADERS = $custom -join "`n"
     $env:CLAUDE_CODE_SUBAGENT_MODEL = $ergo
     $env:ANTHROPIC_DEFAULT_HAIKU_MODEL = $ergo
+    if (Test-ClaudePlanner $cfg) {
+        # Opus / Sonnet run on your own Claude account (subscription sign-in or your ANTHROPIC_API_KEY);
+        # the router passes those requests to Anthropic untouched. Only drop a token a parent claude-ergo set.
+        if ($env:ANTHROPIC_AUTH_TOKEN -eq $key) { Remove-Item Env:ANTHROPIC_AUTH_TOKEN -ErrorAction SilentlyContinue }
+        foreach ($k in @('ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'CLAUDE_CODE_MAX_CONTEXT_TOKENS')) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+        if ($cfg.mainModel -and $cfg.mainModel -ne 'default') { $env:ANTHROPIC_MODEL = $cfg.mainModel } else { Remove-Item Env:ANTHROPIC_MODEL -ErrorAction SilentlyContinue }
+        $env:AZERGO_ACTIVE = $cfg.mode
+        return
+    }
+    $env:ANTHROPIC_AUTH_TOKEN = $key
+    Remove-Item Env:ANTHROPIC_API_KEY -ErrorAction SilentlyContinue
     if ($cfg.mode -eq 'hybrid') {
         $env:ANTHROPIC_DEFAULT_OPUS_MODEL = $cfg.opusName
         $env:ANTHROPIC_DEFAULT_SONNET_MODEL = $cfg.sonnetName
@@ -484,7 +523,10 @@ function Show-Status($cfg) {
     Write-Host "Mode        : $($cfg.mode)   backend: $($cfg.backend)   profile: $($cfg.profile)   region: $($cfg.region)"
     Write-Host "Auth        : $($cfg.authMethod)"
     Write-Host "Ergo model  : $($cfg.ergoModel)"
-    if ($cfg.mode -eq 'hybrid') { Write-Host "Planner     : $($cfg.plannerProvider)  opus=$($cfg.opusModel) sonnet=$($cfg.sonnetModel)  main=$($cfg.mainModel)" }
+    if (Test-ClaudePlanner $cfg) {
+        Write-Host "Planner     : your Claude account (Opus / Sonnet straight to Anthropic)  main=$($cfg.mainModel)"
+        Write-Host "Claude login: $(Get-ClaudeLoginText)"
+    } elseif ($cfg.mode -eq 'hybrid') { Write-Host "Planner     : $($cfg.plannerProvider)  opus=$($cfg.opusModel) sonnet=$($cfg.sonnetModel)  main=$($cfg.mainModel)" }
     if ($cfg.authMethod -eq 'apikey') {
         $src = if ($script:EnvApiKey) { 'AWS_BEARER_TOKEN_BEDROCK env var' } else { [string]$cfg.apiKeyFile }
         $found = if ($script:EnvApiKey -or ($cfg.apiKeyFile -and (Test-Path -LiteralPath $cfg.apiKeyFile))) { 'found' } else { 'NOT FOUND' }
@@ -502,11 +544,42 @@ function Show-Status($cfg) {
     Write-Host "Sessions    : $n"
 }
 
+function Get-ClaudeLogin {
+    # What `claude auth status` reports: $null when the CLI is missing or says nothing usable.
+    $ErrorActionPreference = 'Continue'
+    $c = Get-Command claude -ErrorAction SilentlyContinue
+    if (-not $c) { return $null }
+    try { return ((& $c.Source auth status 2>$null) -join "`n" | ConvertFrom-Json) } catch { return $null }
+}
+
+function Get-ClaudeLoginText {
+    if ($env:ANTHROPIC_API_KEY) { return 'ANTHROPIC_API_KEY (your own key)' }
+    $s = Get-ClaudeLogin
+    if (-not $s) { return 'unknown (Claude Code CLI not found)' }
+    if ($s.loggedIn) { return "signed in ($($s.authMethod))" }
+    return 'NOT signed in. Claude Code asks you to sign in on first launch (or run: claude auth login)'
+}
+
 function Invoke-Doctor($cfg) {
     Invoke-Login $cfg
     Start-Proxy $cfg
+    if (Test-ClaudePlanner $cfg) {
+        # Planner requests go to Anthropic with Claude Code's own sign-in, which only Claude Code holds.
+        # Check that the router reaches Anthropic and that Claude Code is signed in.
+        Write-Az "Claude account: $(Get-ClaudeLoginText)"
+        $body = @{ model = 'claude-sonnet-4-6'; max_tokens = 1; messages = @(@{ role = 'user'; content = 'hi' }) } | ConvertTo-Json -Depth 5
+        try {
+            Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$($cfg.port)/v1/messages" -Body $body -ContentType 'application/json' `
+                -Headers @{ 'anthropic-version' = '2023-06-01' } -TimeoutSec 30 | Out-Null
+            Write-Az 'Router -> Anthropic: reachable' 'Green'
+        } catch {
+            $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+            if ($code -eq 401) { Write-Az 'Router -> Anthropic: reachable (Claude Code supplies your sign-in)' 'Green' }
+            else { Write-Az "Router -> Anthropic: FAILED: $($_.Exception.Message)" 'Red' }
+        }
+    }
     $models = @($cfg.ergoModel)
-    if ($cfg.mode -eq 'hybrid') { $models += $cfg.opusName }
+    if ($cfg.mode -eq 'hybrid' -and -not (Test-ClaudePlanner $cfg)) { $models += $cfg.opusName }
     foreach ($m in $models) {
         $body = @{ model = $m; max_tokens = 8192; messages = @(@{ role = 'user'; content = 'Reply with exactly: OK' }) } | ConvertTo-Json -Depth 5
         try {
@@ -540,6 +613,7 @@ while ($i -lt $rest.Count) {
         '--profile'    { $overrides.profile = [string]$rest[$i + 1]; $i += 2; continue }
         '--region'     { $overrides.region = [string]$rest[$i + 1]; $i += 2; continue }
         '--backend'    { $overrides.backend = [string]$rest[$i + 1]; $i += 2; continue }
+        '--planner'    { $overrides.plannerProvider = [string]$rest[$i + 1]; $i += 2; continue }
         '--auth'       { $overrides.authMethod = [string]$rest[$i + 1]; $i += 2; continue }
         '--api-key-file' { $overrides.apiKeyFile = [string]$rest[$i + 1]; $overrides.authMethod = 'apikey'; $i += 2; continue }
         '--access-key-file' { $overrides.accessKeyFile = [string]$rest[$i + 1]; $overrides.authMethod = 'keyfile'; $i += 2; continue }
@@ -556,6 +630,7 @@ foreach ($k in $overrides.Keys) { $cfg[$k] = $overrides[$k] }
 if ($cfg.mode -notin @('ergo', 'hybrid')) { Fail "Unknown mode '$($cfg.mode)'. Use ergo or hybrid." }
 $cfg.authMethod = Resolve-AuthMethod $cfg
 if ($cfg.backend -notin @('converse', 'openai')) { Fail "Unknown backend '$($cfg.backend)'. Use converse or openai." }
+if ($cfg.plannerProvider -notin @('claude', 'bedrock', 'anthropic')) { Fail "Unknown plannerProvider '$($cfg.plannerProvider)'. Use claude, bedrock or anthropic." }
 
 switch ($action) {
     'login'   { Invoke-Login $cfg -Force; break }
@@ -570,11 +645,16 @@ switch ($action) {
         $claude = Get-Command claude -ErrorAction SilentlyContinue
         if (-not $claude) { Fail 'Claude Code CLI not found. Install it: irm https://claude.ai/install.ps1 | iex' }
         Test-UserSettingsOverride
+        if ((Test-ClaudePlanner $cfg) -and -not $env:ANTHROPIC_API_KEY) {
+            $s = Get-ClaudeLogin
+            if ($s -and -not $s.loggedIn) { Write-Az 'Opus / Sonnet run on your Claude account, and Claude Code is not signed in yet. Sign in when it asks (or run: claude auth login).' 'Yellow' }
+        }
         Invoke-Login $cfg
         Start-Proxy $cfg
         Register-Session
         Set-ClaudeEnv $cfg
-        $label = if ($cfg.mode -eq 'hybrid') { "hybrid: $($cfg.mainModel) plans, $($cfg.ergoModel) runs subagents" } else { "all requests -> $($cfg.ergoModel)" }
+        $label = if (Test-ClaudePlanner $cfg) { "hybrid: $($cfg.mainModel) on your Claude account plans, $($cfg.ergoModel) runs subagents" }
+                 elseif ($cfg.mode -eq 'hybrid') { "hybrid: $($cfg.mainModel) plans, $($cfg.ergoModel) runs subagents" } else { "all requests -> $($cfg.ergoModel)" }
         Write-Az "Launching Claude Code ($label)" 'Green'
         $code = 0
         try { & $claude.Source @claudeArgs; $code = $LASTEXITCODE }

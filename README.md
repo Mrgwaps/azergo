@@ -27,19 +27,23 @@ proxy, one for Claude) and a **long-term Bedrock API key** in your environment. 
 | Terminals | 2 (proxy + client) | **1**: `claude-ergo` starts the proxy in the background, reuses it across sessions, and stops it when the last session exits |
 | Auth | long-term `AWS_BEARER_TOKEN_BEDROCK` | **`aws login`** (your normal console sign-in; no Organization or paid plan) or **IAM Identity Center**: short-lived credentials that refresh automatically, re-login when expired |
 | Proxy key | fixed `sk-ergo-local` | random per-install key, owner-only file permissions, bound to `127.0.0.1` |
-| Models | everything on Ergo | `ergo` mode **or** `hybrid`: Claude Opus/Sonnet plan, Ergo runs subagents and background tasks |
+| Models | everything on Ergo | `ergo` mode **or** `hybrid`: Claude Opus/Sonnet plan **on your own Claude account**, Ergo runs subagents and background tasks |
 | OS | bash | Windows (PowerShell/cmd) **and** macOS/Linux (bash) |
 
 ## How it works
 
 ```
  claude-ergo
-   ├─ aws login | aws sso login             (only when the session expired)
-   ├─ LiteLLM proxy  127.0.0.1:4000          (background, hidden, reused, auto-stopped)
-   │     ├─ global.amazon.ergo-1.0  ──► Bedrock Converse (SigV4, your profile)
-   │     └─ claude-opus / sonnet    ──► Bedrock (same profile) or Anthropic API   [hybrid]
-   └─ claude                                 (ANTHROPIC_BASE_URL → proxy, per-mode model env)
+   ├─ aws login | aws sso login               (only when the session expired)
+   ├─ azergo router  127.0.0.1:4000            (background, hidden, reused, auto-stopped)
+   │     ├─ global.amazon.ergo-1.0  ──► LiteLLM 127.0.0.1:4001 ──► Bedrock Converse (SigV4, your profile)
+   │     └─ claude-opus / sonnet    ──► api.anthropic.com, unchanged, on your own Claude sign-in   [hybrid]
+   └─ claude                                   (ANTHROPIC_BASE_URL → router, per-mode model env)
 ```
+
+The router picks the route from the model each request names. Ergo requests must carry the
+launcher's local key; Claude requests go to Anthropic exactly as Claude Code sent them, with your
+subscription sign-in (or your own `ANTHROPIC_API_KEY`). The router never stores or logs them.
 
 ## Quick start
 
@@ -74,7 +78,8 @@ cd azergo && ./scripts/azergo-setup.sh
 By default the setup script adds an `azergo` profile to `~/.aws/config` and runs `aws login`. A browser opens on the
 normal AWS console sign-in page, where you approve the request. With `-AuthMethod sso` (`--auth sso`) it asks for your
 SSO start URL, Identity Center region, account ID and permission set instead. It then checks that
-Ergo is visible, finds Claude inference profiles for hybrid mode, and puts `claude-ergo` on your PATH.
+Ergo is visible and puts `claude-ergo` on your PATH. Hybrid mode needs nothing on AWS for Claude: Opus and
+Sonnet use the Claude account you already sign in to Claude Code with.
 Inside Claude Code you can run `/azergo:ergo-setup` instead.
 
 Already have a profile (`aws login`, SSO or anything else)? Use `.\scripts\azergo-setup.ps1 -UseExistingProfile -Profile my-profile`.
@@ -93,12 +98,12 @@ The file can hold other text too: the first `AKIA...`/`ASIA...` ID and the 40-ch
 .\scripts\azergo-setup.ps1 -AuthMethod apikey -ApiKeyFile D:\secrets\bedrock_key.txt -Mode ergo
 ```
 
-The file can hold other text too: the first `ABSK...` or `bedrock-api-key-...` token is used, and `AWS_BEARER_TOKEN_BEDROCK` also works. The IAM user behind the key needs [`iam/ergo-permission-set-policy.json`](iam/ergo-permission-set-policy.json). An API key can only call models, not list them, so hybrid mode needs `-OpusModel` and `-SonnetModel`.
+The file can hold other text too: the first `ABSK...` or `bedrock-api-key-...` token is used, and `AWS_BEARER_TOKEN_BEDROCK` also works. The IAM user behind the key needs [`iam/ergo-permission-set-policy.json`](iam/ergo-permission-set-policy.json).
 
 ### 3. Code
 
 ```bash
-claude-ergo                 # hybrid (default): Claude plans, Ergo runs subagents
+claude-ergo                 # hybrid (default): Claude plans on your Claude account, Ergo runs subagents
 claude-ergo --mode ergo     # everything on Ergo (1M-token context)
 claude-ergo doctor          # end-to-end smoke test
 ```
@@ -109,8 +114,8 @@ Arguments the launcher doesn't recognise go to `claude`, for example `claude-erg
 
 | Role | Model |
 |---|---|
-| Plan mode | Claude **Opus** |
-| Main loop | Claude **Sonnet** (`mainModel: opusplan`), or Opus/Sonnet throughout |
+| Plan mode | Claude **Opus**, on your Claude account |
+| Main loop | Claude **Sonnet** (`mainModel: opusplan`), or Opus/Sonnet throughout, or `default` for your own `/model` choice |
 | Subagents (Task tool) | **Amazon Ergo-1.0** (`CLAUDE_CODE_SUBAGENT_MODEL`) |
 | Background / Haiku-class tasks | **Amazon Ergo-1.0** |
 
@@ -118,8 +123,20 @@ Claude does the reasoning-heavy planning and review. The token-heavy execution g
 $1 / $3 per million tokens. The plugin ships an `ergo-executor` subagent built for running a planned
 step end to end.
 
-The planner runs on **Bedrock** with the same AWS profile by default (`plannerProvider: bedrock`).
-Set it to `anthropic` to use Anthropic's API instead. The proxy then reads `ANTHROPIC_API_KEY`.
+By default (`plannerProvider: claude`) Opus and Sonnet run on **your own Claude account**: the
+Pro/Max/Team/Enterprise subscription you sign in to Claude Code with, or your own `ANTHROPIC_API_KEY`.
+Their usage counts against that account just like a normal Claude Code session; only Ergo is billed
+through AWS. If Claude Code isn't signed in yet, it asks you on first launch (or run `claude auth login`).
+
+Other planners, for accounts that want everything on AWS:
+
+| `plannerProvider` | Opus / Sonnet run on |
+|---|---|
+| `claude` (default) | your Claude sign-in, straight to Anthropic |
+| `bedrock` | Claude on Bedrock with the same AWS credentials (set `opusModel` / `sonnetModel` to inference profile IDs; needs Anthropic model access on the account) |
+| `anthropic` | Anthropic's API through LiteLLM, using `ANTHROPIC_API_KEY` from the launcher's environment |
+
+Pick one per run with `--planner`, or save it with `azergo-setup -PlannerProvider` (`--planner` on macOS/Linux).
 
 ## Commands and options
 
@@ -130,11 +147,12 @@ Set it to `anthropic` to use Anthropic's API instead. The proxy then reads `ANTH
 | `claude-ergo status` | sign-in method and session, proxy, mode, sessions |
 | `claude-ergo login` | sign in again (`aws login` or `aws sso login`) |
 | `claude-ergo logs` | tail the proxy logs |
-| `claude-ergo doctor` | send test requests to Ergo (and the planner in hybrid mode) |
+| `claude-ergo doctor` | send a test request to Ergo, check the route to Anthropic and your Claude sign-in (or test the Bedrock planner) |
 
 | Flag | Default | |
 |---|---|---|
 | `--mode ergo\|hybrid` | `hybrid` | model routing |
+| `--planner claude\|bedrock\|anthropic` | `claude` | where hybrid mode's Opus / Sonnet run |
 | `--profile NAME` | `azergo` | AWS CLI profile |
 | `--auth auto\|login\|sso\|profile\|keyfile\|apikey` | `auto` | how to sign in; `auto` reads it from config.json / the profile |
 | `--access-key-file PATH` | | use the IAM access key in PATH (implies `--auth keyfile`) |
@@ -158,9 +176,13 @@ just ask it things like *"why is Ergo returning 403?"*.
 - No long-term AWS keys are needed. With `aws login` or SSO, credentials are short-lived and refresh automatically.
 - With `keyfile`, the access key stays in your own file. The helper prints it only to the AWS SDK/CLI that asked (the standard `credential_process` contract), and it never reaches Claude Code.
 - With a Bedrock API key, the key stays in your own file. It is read at proxy start, passed only to the proxy process through its environment (never on a command line), and removed from Claude Code's environment. Prefer `aws login` where you can, because API keys are long-lived.
-- The proxy listens on `127.0.0.1` only and requires a random master key. The key is in
-  `~/.azergo/master_key` (owner-only) and is passed to Claude Code as `ANTHROPIC_AUTH_TOKEN`.
-- `ANTHROPIC_API_KEY` and `AWS_BEARER_TOKEN_BEDROCK` are removed from the Claude Code process environment.
+- The router listens on `127.0.0.1` only, and Ergo requests need a random local key. The key is in
+  `~/.azergo/master_key` (owner-only) and reaches Claude Code in the `x-azergo-key` header
+  (`ANTHROPIC_CUSTOM_HEADERS`), plus `ANTHROPIC_AUTH_TOKEN` in ergo mode. The router removes it before
+  anything goes to Anthropic.
+- Your Claude sign-in is only ever sent to Anthropic. The router removes it from Ergo requests
+  before they reach LiteLLM, and it never stores or logs headers.
+- `AWS_BEARER_TOKEN_BEDROCK` is removed from the Claude Code process environment.
 - Least-privilege IAM policy: [`iam/ergo-permission-set-policy.json`](iam/ergo-permission-set-policy.json).
 
 ## Troubleshooting
